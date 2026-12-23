@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.jsonl
+*.log
+*.safetensors
+*.gguf
+*.npz
+.env*
+.venv/
+venv/
+results/
+.setup/
+.DS_Store
+runner/tests/tmp*/
+rank.txt
+model-dir.txt
