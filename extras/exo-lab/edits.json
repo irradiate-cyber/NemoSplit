@@ -1,0 +1,69 @@
+{
+  "source_digest": "a50d765908c82c3d4b231d305ce675798535f36a2ab9a813b927c9ff293aab1a",
+  "runtime": {
+    "split.py": "1ffb9ab6bd7d935eff4d313673934b98065ccf389be6697a9adce9f286e46b80",
+    "weights.py": "f39b988df4d2432abce1d20982c7b55964537d210416c449ce1ebc8b1dae9042",
+    "wire.py": "ce7c79ad541d7cb2967e5e59cd89aae44c21a8f77c59ece3c5adc8779d356b99"
+  },
+  "patched_files": {
+    "src/exo/api/main.py": [
+      "9cceaef0e07215b4e1f7aa4ae5b131abbc120c6471c1b831b7eb92d58ea40c85",
+      "66c3c0c1f790dc9222872e3f8f0a74b65d970cdbacb79028766527344a95bf5e",
+      [
+        [
+          322,
+          322,
+          "    def _setup_text_routes(self) -> None:\n        self.app.get(\"/models\")(self.get_models)\n        self.app.get(\"/v1/models\")(self.get_models)\n        self.app.post(\"/v1/chat/completions\", response_model=None)(\n            self.chat_completions\n        )\n        self.app.post(\"/bench/chat/completions\")(self.bench_chat_completions)\n\n"
+        ],
+        [
+          330,
+          332,
+          "        self._setup_text_routes()\n"
+        ],
+        [
+          335,
+          339,
+          ""
+        ]
+      ]
+    ],
+    "src/exo/routing/connection_message.py": [
+      "bfff79459b59bb7737aa6e4954d60eb081fa5512d074c57c56a39375c957fa5e",
+      "e6fd0342e198d722ec08aaf436f223d4aa46d7d31737ced16c9b58993fc85dbe",
+      [
+        [
+          0,
+          1,
+          "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from exo_pyo3_bindings import PyFromSwarm\n"
+        ]
+      ]
+    ],
+    "src/exo/utils/channels.py": [
+      "841f3e30bef2f55c9d9ef16b5fa58c8b1420b39e673592fbba1ebe0a9fb046df",
+      "5312553b404f9b84186f22286d46c256a783203e522335dd800c46396e5409d8",
+      [
+        [
+          22,
+          25,
+          "try:\n    from anyio.streams.memory import MemoryObjectStreamState as AnyioState\nexcept ImportError:  # AnyIO 4.16\n    from anyio.streams.memory import _MemoryObjectStreamState as AnyioState\n"
+        ]
+      ]
+    ],
+    "src/exo/worker/runner/bootstrap.py": [
+      "48a04cd65ba0055a6a077a18c711546fd1e5194eed264fdb0de4f3903f3ed3ae",
+      "54546742712e15d98f9a1c1a64f53cdf6b3c2a834dae98cd107a378078faaf00",
+      [
+        [
+          1,
+          2,
+          ""
+        ],
+        [
+          21,
+          21,
+          "    import resource\n\n"
+        ]
+      ]
+    ]
+  }
+}

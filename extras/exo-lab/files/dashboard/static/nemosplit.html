@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>NemoSplit · Local experiment</title>
+<style>
+:root{color-scheme:dark;--gold:#ffcf28;--dim:#b2b2ad;--edge:#383835}
+*{box-sizing:border-box}
+body{background:#0b0b0b;color:#f5f4ec;margin:0;font:16px/1.55 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:5vh 5vw}
+header,footer,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--edge);padding-bottom:18px}
+b,code,small,#usage{font:13px/1.55 ui-monospace,monospace;color:var(--dim)}
+b{color:var(--gold);letter-spacing:.1em;font-weight:bold}
+b:before{content:"";display:inline-block;width:9px;height:15px;margin-right:20px;background:var(--gold);box-shadow:11px 0 #a68412;vertical-align:middle}
+#check{margin-left:auto}
+#state{font-size:14px;color:var(--dim)}
+h1{font-size:clamp(27px,5vw,42px);letter-spacing:-.04em;line-height:1.2;margin:32px 0 4px}
+code{overflow-wrap:anywhere}
+form,section{margin-top:24px;border:1px solid var(--edge);border-radius:10px;background:#151514;padding:20px}
+h2,label{font-size:15px;font-weight:600;margin:0}
+textarea,input,button{color:inherit;font:inherit;background:#0a0a09;border:1px solid #484846;border-radius:6px;padding:9px 12px}
+textarea{display:block;resize:vertical;width:100%;min-height:130px;margin:10px 0 16px;line-height:1.5}
+textarea::placeholder{color:#999}
+input{width:6em}
+button{cursor:pointer;font-weight:600;font-size:14px}
+button:hover:not(:disabled){border-color:var(--gold)}
+button:disabled{opacity:.5;cursor:default}
+#send{margin-left:auto;color:#151514;background:var(--gold);border-color:var(--gold);padding-inline:22px}
+:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+#feedback{color:var(--gold);margin-top:12px;overflow-wrap:anywhere}
+#feedback:empty{margin:0}
+#usage{margin-left:auto}
+#answer{white-space:pre-wrap;overflow-wrap:anywhere;margin:14px 0 0;line-height:1.65}
+#answer:empty:before{content:"Your answer will appear here.";color:var(--dim)}
+footer{margin:16px 0}
+@media(max-width:540px){#check,#usage{margin-left:0}b{width:100%}form,section{padding:14px}label[for=limit]{flex:1}#reset{margin-left:auto}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<b>EXO / NEMOSPLIT LAB</b>
+<span id="state" role="status">Checking model…</span>
+<button id="check" type="button">Reconnect</button>
+<button id="unload" type="button">Unload both</button>
+</header>
+<h1>NemoChonk Nano</h1>
+<code id="model">mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp</code>
+<form id="chat" autocomplete="off">
+<label for="question">Prompt</label>
+<textarea id="question" rows="6" required spellcheck="false" placeholder="Ask a question or paste a document with your question."></textarea>
+<div class="row">
+<label for="limit">Max output tokens</label>
+<input id="limit" type="number" min="1" max="2048" step="1" required value="512">
+<button id="reset" type="reset">Reset</button>
+<button id="send" type="submit" disabled>Send →</button>
+</div>
+<div id="feedback" role="status"></div>
+</form>
+<section aria-labelledby="response">
+<div class="row"><h2 id="response">Response</h2><span id="usage"></span></div>
+<div id="answer" aria-live="polite"></div>
+</section>
+<footer><small>Two Macs · 32K context · Text only · 165s idle timeout<br>Each prompt starts fresh. Up to 30,720 formatted input tokens. Output counts include reasoning.</small></footer>
+</main>
+<script>
+"use strict";
+const field = id => document.getElementById(id);
+const model = field("model").textContent;
+const question = field("question"), limit = field("limit"), chat = field("chat");
+let ready = false, busy = false;
+function lock(value) {
+  busy = value;
+  for (const id of ["check","reset","limit","unload"]) field(id).disabled = value;
+  question.readOnly = value;
+  field("send").disabled = busy || !ready;
+}
+async function request(path, options) {
+  const response = await fetch(path, {mode:"same-origin",redirect:"error",cache:"no-store",...options});
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.error) {
+    const message = result?.error?.message || result?.detail || result?.error;
+    throw Error(typeof message === "string" ? message : "Request failed (HTTP " + response.status + "). Check the local runner.");
+  }
+  if (!result) throw Error("Expected JSON from the local model API.");
+  return result;
+}
+function explain(error) {
+  field("feedback").textContent = error instanceof TypeError ?
+    "Cannot reach the local API. Check both runners, then check the model again." : error.message;
+}
+async function checkModel() {
+  lock(true);
+  ready = false;
+  field("state").textContent = "Checking model…";
+  field("feedback").textContent = "";
+  try {
+    const result = await request("/v1/models",{signal:AbortSignal.timeout(10000)});
+    ready = Array.isArray(result.data) && result.data.some(item => item?.id === model);
+    if (!ready) throw Error("This API does not list the required model. Start the NemoSplit backend and check again.");
+  } catch (error) { explain(error); }
+  field("state").textContent = ready ? "Model ready" : "Unavailable";
+  lock(false);
+}
+field("check").onclick = checkModel;
+field("unload").onclick = async () => {
+  lock(true);
+  try {
+    await request("/local/unload",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({unload:true})});
+    ready=false;
+    field("state").textContent="Shutdown requested";
+    field("feedback").textContent="Relaunch both stages before reconnecting.";
+  } catch(error) { explain(error); }
+  finally { lock(false); }
+};
+chat.onreset = () => {
+  for (const id of ["feedback","answer","usage"]) field(id).textContent = "";
+  question.focus();
+};
+chat.onsubmit = async event => {
+  event.preventDefault();
+  if (busy || !ready || !chat.reportValidity()) return;
+  const content = question.value.trim();
+  if (!content) {
+    field("feedback").textContent = "Enter a prompt first.";
+    return;
+  }
+  const payload = {model,messages:[{role:"user",content}],stream:false,temperature:0,
+    max_tokens:limit.valueAsNumber,reasoning_effort:"low"};
+  lock(true);
+  field("answer").textContent = field("usage").textContent = "";
+  field("feedback").textContent = "Generating… The answer arrives when generation finishes.";
+  try {
+    const result = await request("/v1/chat/completions",{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+    });
+    const choice = result.choices?.[0], answer = choice?.message?.content;
+    const usage = result.usage;
+    if (usage) field("usage").textContent = [ ["prompt","in"],["completion","out"],["total","total"] ]
+      .map(([key,label]) => (usage[key+"_tokens"] ?? "–")+" "+label).join(" · ");
+    const limited = choice?.finish_reason === "length";
+    if (typeof answer === "string") field("answer").textContent = answer;
+    field("feedback").textContent = limited ? "Output limit reached. Try a shorter question or raise the limit." :
+      !field("answer").textContent.trim() ? "No answer returned. Check the runner and output budget." : "";
+  } catch (error) { explain(error); }
+  finally { lock(false); }
+};
+checkModel();
+</script>
+</body>
+</html>

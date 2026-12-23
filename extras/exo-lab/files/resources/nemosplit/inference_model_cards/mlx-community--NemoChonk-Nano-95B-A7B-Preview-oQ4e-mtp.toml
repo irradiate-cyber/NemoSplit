@@ -1,0 +1,15 @@
+model_id = "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+n_layers = 40
+hidden_size = 3072
+supports_tensor = false
+tasks = ["TextGeneration"]
+family = "mistral_large5"
+quantization = "oQ4e"
+base_model = "NemoChonk Nano 95B A7B Preview"
+capabilities = ["text"]
+context_length = 32768
+trust_remote_code = false
+[storage_size]
+in_bytes = 53281895292
+[sampling_defaults]
+temperature = 0.0

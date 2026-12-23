@@ -6,7 +6,14 @@
 
 [Read the Irradiate blog](https://www.irradiatellc.com/blog) · [Get the matching MLX checkpoint](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) · [Apple’s distributed inference research](https://machinelearning.apple.com/research/mlx-distributed-inference)
 
-This is an experimental, standalone text runner. The reference pair used two 36 GiB M4 Max Mac Studios, matching macOS 27.3.1 builds, MLX 0.32.5 and oMLX 0.8.8. Vision, multi-token prediction and SSD expert offloading were disabled. A fresh install on an independent pair is still untested. The optional `exo` command depends on a separate experimental fork. The commands below work independently of EXO.
+The reference pair used two 36 GiB M4 Max Mac Studios, matching macOS 27.3.1 builds, MLX 0.32.5 and oMLX 0.8.8. Vision, multi-token prediction and SSD expert offloading were disabled. A fresh install on an independent pair is still untested.
+
+- **Standalone runner.** [Compare TCP and RDMA through 64K input tokens](benchmarks/README.md). In five matched short trials, median generation rose from 14.59 to 26.19 tok/s with RDMA.
+- **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with a fixed 20/20 split, TCP over Thunderbolt Bridge and a 32,768-token window. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
+
+[![Live Safari session showing NemoSplit Lab answering that two Macs with 20 layers each run 40 layers](benchmarks/exo/panel.jpg)](benchmarks/README.md#web-panel-and-exo-api)
+
+The Safari request above generated 76 tokens at **18.53 tok/s**. [See the controller and worker screenshots](benchmarks/README.md#the-same-safari-request-on-both-macs).
 
 ## Before you start
 
@@ -20,41 +27,37 @@ This is an experimental, standalone text runner. The reference pair used two 36 
 
 ## 1. Enable RDMA on both Macs
 
-For TCP only, skip this step. Save work and restart one Mac at a time. Keep a display and keyboard handy for the first sign-in. On our pair, searching System Settings for **RDMA** opened **Privacy & Security → Developer Tools → RDMA over Thunderbolt**. Turn it on, choose **Turn On & Restart**, then verify the switch stayed on.
+For TCP only, skip this step. Save work and restart one Mac at a time. Keep a display and keyboard handy for the first sign-in. On our pair, searching System Settings for **RDMA** opened **Privacy & Security → Developer Tools → RDMA over Thunderbolt**. Turn it on, choose **Turn On & Restart**, then verify the switch stayed on. [Watch Apple demonstrate the switch at 7:11](https://developer.apple.com/videos/play/wwdc2026/233/?time=431).
 
 On supported systems without the switch, follow [MLX’s Recovery instructions](https://ml-explore.github.io/mlx/build/html/usage/distributed.html#enabling-rdma). Shut down the Mac, hold the power button until startup options appear, choose **Options → Continue**, then **Utilities → Terminal**. Run `rdma_ctl enable` there and reboot. See also [Apple TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt).
 
 ## 2. Install on a fresh pair
 
-Use a native arm64 zsh Terminal as your normal user on each Mac. The installer downloads a checked uv archive, Python, pinned packages and a checked oMLX archive. Review [the installer](runtime/setup.zsh) first. It creates a private runtime in `~/Applications/NemoSplit`. The benchmark code goes in `~/Applications/NemoRDMA`. Use the same Git revision on both Macs. If those directories already exist, inspect them before proceeding. Setup leaves an existing runtime alone.
+Open a native arm64 Terminal as your normal user on each Mac. Run these commands on both and confirm the Git revisions match.
 
 ```zsh
 git clone https://github.com/irradiate-cyber/NemoSplit.git
 cd NemoSplit
 git rev-parse HEAD
-shasum -a 256 -c SHA256SUMS
 ```
 
-Stop on any mismatch. Run **one** setup command on each Mac from the checkout root. On the worker, run
+Review the [guided setup](setup.sh) and [runtime installer](runtime/setup.zsh). For a read-only preflight, run `bash setup.sh worker --check` or `bash setup.sh controller --check` on the corresponding Mac. This checks local files and reports the bridge address if available. Step 4 tests the connection between Macs.
 
-```zsh
-zsh -f runtime/setup.zsh worker
-```
+Run **one command on each Mac** from the checkout root. Choose the last row for the optional web panel.
 
-On the controller, run
+| Mac | Setup command |
+| --- | --- |
+| Worker, rank 1 | `bash setup.sh worker` |
+| Controller, rank 0 | `bash setup.sh controller` |
+| Controller, rank 0 with EXO NemoLab | `bash setup.sh controller --with-exo-lab` |
 
-```zsh
-zsh -f runtime/setup.zsh controller
-```
+Setup verifies `SHA256SUMS` and checks the default model folder above. It downloads uv, Python, pinned packages and oMLX for a private runtime under `~/Applications/NemoSplit` and installs the benchmark scripts under `~/Applications/NemoRDMA`. It reuses matching installations and stops on conflicting files. The optional lab creates `~/Applications/EXO-NemoLab` and stops if that path exists. Setup leaves network settings alone and starts no listeners.
 
-Check that the layout digests match and both installations verified Metal. On both Macs, install the benchmark files from the same checkout.
+Check that both fresh installs printed matching layout digests and verified Metal. For the standalone comparison, continue with steps 3–6. The generated `.command` launchers use TCP only. For the web panel, follow the [lab startup guide](extras/exo-lab/README.md#start-a-session). The separate `launch.py exo` command targets an experimental EXO-Native fork outside this package.
 
-```zsh
-mkdir -m 700 "$HOME/Applications/NemoRDMA" &&
-  cp runner/*.py "$HOME/Applications/NemoRDMA/"
-```
+### Query from another computer
 
-The generated `.command` launchers run the original TCP-only runtime. Use the following Terminal commands for the comparison.
+The lab listens on the controller’s loopback address by default. Use [an existing SSH tunnel or the opt-in HTTPS API](extras/exo-lab/NETWORK.md) to query it from another computer. Starting HTTPS mode disables the panel for that session.
 
 ## 3. Connect the pair
 
@@ -117,7 +120,7 @@ For an interactive text session, run the following on both sides, type at the co
 "$PY" -Bsu launch.py chat "$RANK" "$PEER" "$MODE"
 ```
 
-For the short benchmark, two warmups precede five 42-token gardening prompts capped at 128 generated tokens.
+For the short benchmark, two warmups precede five 42-token gardening prompts capped at 128 generated tokens. [Copy the exact prompts and check the settings](benchmarks/README.md#copy-the-test-prompts).
 
 ```zsh
 "$PY" -Bsu launch.py bench "$RANK" "$PEER" "$MODE" "$TAG"
@@ -154,14 +157,22 @@ ifconfig "$PORT_IF"
 
 This removes only the alias. The macOS RDMA switch stays on. The scripts leave model files, network settings and the firewall alone.
 
+## Downloads and references
+
+- [NemoChonk Nano 95B oQ4e on Hugging Face](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/main) · Full MLX checkpoint for both Macs.
+- [oMLX 0.8.8](https://github.com/jundot/omlx/releases/tag/v0.8.8) · Source of the decoder used by NemoSplit.
+- [EXO 1.0.71](https://github.com/exo-explore/exo/releases/tag/v1.0.71) · Upstream release used by the [optional lab](extras/exo-lab/README.md).
+- [Apple’s RDMA switch walkthrough](https://developer.apple.com/videos/play/wwdc2026/233/?time=431) · [MLX Recovery instructions](https://ml-explore.github.io/mlx/build/html/usage/distributed.html#enabling-rdma) · [Apple’s Mac Studio research](https://machinelearning.apple.com/research/mlx-distributed-inference).
+
 ## Offline tests and dependencies
 
 From the checkout root, with Python 3.12 and NumPy installed, run
 
 ```zsh
+python3 -B tests/test_setup.py -v
 python3 -B -m unittest discover -s runner/tests -v
 ```
 
-These tests use local sockets, synthetic data and simulated MLX devices. A real two-Mac run is required to validate Metal, memory headroom and RDMA. The long benchmark checks a six-module source hash to preserve comparability with the reference code.
+The setup tests use temporary folders and simulated macOS commands. The runner tests use local sockets, synthetic data and simulated MLX devices. A real two-Mac run is required to validate Metal, memory headroom and RDMA. The long benchmark checks a six-module source hash to preserve comparability with the reference code.
 
 The installer fetches the decoder from [oMLX 0.8.8](https://github.com/jundot/omlx/tree/9e7ef0703f902d0bbcdd5e61f707aef590cc9359/omlx/patches/mistral_large5) and retains its [license](https://github.com/jundot/omlx/blob/v0.8.8/LICENSE) and [NOTICE](https://github.com/jundot/omlx/blob/v0.8.8/NOTICE). Other dependencies include [MLX](https://github.com/ml-explore/mlx), [MLX-LM](https://github.com/ml-explore/mlx-lm), [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm) and [uv](https://github.com/astral-sh/uv). Review the [model terms](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) separately. This repository contains no model weights or installed runtime.

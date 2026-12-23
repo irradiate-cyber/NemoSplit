@@ -1,0 +1,5 @@
+run,endpoint,prompt_tokens,generated_tokens,time_to_first_token_s,decode_tok_s,controller_read_B,worker_read_B,controller_pageins,worker_pageins,controller_new_swapouts,worker_new_swapouts
+api,/v1/chat/completions,29,24,0.56,17.59,2793472,2895872,116,113,0,0
+api,/bench/chat/completions,8323,21,29.392,16.83,626688,454656,19,17,0,0
+api-sse,/v1/chat/completions,28,20,0.167,19.71,32768,49152,2,3,0,0
+safari,/v1/chat/completions,48,76,0.685,18.53,2891776,2863104,115,114,0,0

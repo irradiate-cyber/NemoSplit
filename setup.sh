@@ -1,0 +1,114 @@
+#!/bin/bash
+# macOS 3.2-compatible wrapper. The installed runtime stays in its final location.
+set -euo pipefail
+umask 077
+
+fail() { printf 'Setup stopped. %s\n' "$*" >&2; exit 1; }
+usage() {
+    printf '%s\n' 'Usage: bash setup.sh worker|controller [--check]' \
+        '       bash setup.sh controller --with-exo-lab'
+}
+case "${1:-}" in
+    worker) rank=1; launcher=Start-Worker.command ;;
+    controller) rank=0; launcher=Ask-Controller.command ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+role=$1
+option=${2:-}
+[[ $# == 1 || ( $# == 2 && ( $option == --check ||
+    ( $role == controller && $option == --with-exo-lab ) ) ) ]] || { usage >&2; exit 2; }
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail 'Use a native Apple silicon terminal.'
+[[ $EUID != 0 && ${HOME:-} == /* && $HOME != / ]] || fail 'Run as a normal user with an absolute home directory.'
+unset CDPATH PYTHONHOME PYTHONPATH VIRTUAL_ENV
+cd -P -- "$(dirname -- "$0")"
+
+runtime="$HOME/Applications/NemoSplit"
+overlay="$HOME/Applications/NemoRDMA"
+lab="$HOME/Applications/EXO-NemoLab"
+python="$runtime/venv/bin/python"
+model="$HOME/.lmstudio/models/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+modules=(runner/{benchmark,compare,compare_long,fabric,launch,long20,split,weights,wire}.py)
+
+# Require a manifest entry for every file used. Ignore extra local Python files.
+sources=(runtime/{setup.zsh,requirements.txt,split.py,weights.py,wire.py} "${modules[@]}")
+if [[ $option == --with-exo-lab ]]; then
+    [[ ! -e $lab && ! -L $lab ]] || fail "Existing $lab. Run bash setup.sh controller without the add-on."
+    sources+=(extras/exo-lab/setup.zsh)
+fi
+manifest=$(awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ && substr($0,65,2)=="  " { print substr($0,67) }' SHA256SUMS)
+for src in "${sources[@]}"; do
+    [[ -f $src && ! -L $src ]] || fail "Missing regular source file $src"
+    [[ $'\n'$manifest$'\n' == *$'\n'"$src"$'\n'* ]] || fail "Missing checksum for $src"
+done
+shasum -a 256 -c SHA256SUMS || fail 'Checksum mismatch. Check your checkout.'
+[[ -d $model ]] || fail "Download the full checkpoint first. Expected $model"
+model=$(cd -P -- "$model" && pwd -P)
+for f in config.json tokenizer.json model.safetensors.index.json; do
+    [[ -f $model/$f && -r $model/$f ]] || fail "Missing $model/$f"
+done
+compgen -G "$model/*.safetensors" >/dev/null || fail "No weight shards in $model"
+
+for dir in "$HOME/Applications" "$runtime" "$overlay"; do
+    [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || fail "Inspect the existing path $dir"
+done
+check_files() {
+    local target=$1 src file
+    shift
+    for src in "$@"; do
+        file="$target/${src##*/}"
+        [[ -f $file && ! -L $file ]] && cmp -s "$src" "$file" ||
+            fail "Missing or different file $file. Existing files left alone."
+    done
+}
+check_runtime() {
+    [[ ! -e $runtime/.setup && -x $python &&
+       -f $runtime/rank.txt && -f $runtime/model-dir.txt ]] ||
+        fail "Incomplete or different installation in $runtime. Inspect it before retrying."
+    [[ $(cat "$runtime/rank.txt") == "$rank" ]] || fail 'Installed role differs. Check worker or controller.'
+    [[ -x $runtime/$launcher ]] || fail "Incomplete installation. Missing $launcher."
+    [[ $(cat "$runtime/model-dir.txt") == "$model" ]] || fail 'Installed checkpoint path differs.'
+    check_files "$runtime" runtime/{split,weights,wire}.py
+}
+
+# Check both destinations before creating anything. Exclusive mkdir prevents replacement.
+if [[ -d $overlay ]]; then check_files "$overlay" "${modules[@]}"; fi
+if [[ -d $runtime ]]; then
+    check_runtime
+elif [[ $option != --check ]]; then
+    printf 'Installing the isolated %s runtime. This downloads its dependencies.\n' "$role"
+    zsh -f runtime/setup.zsh "$role"
+    check_runtime
+fi
+if [[ ! -d $overlay && $option != --check ]]; then
+    mkdir -m 700 "$overlay"
+    cp "${modules[@]}" "$overlay/"
+    check_files "$overlay" "${modules[@]}"
+fi
+if [[ $option == --with-exo-lab ]]; then
+    printf 'Installing the optional EXO lab on this controller.\n'
+    zsh -f "$PWD/extras/exo-lab/setup.zsh"
+fi
+
+printf '%s (rank %s)\n' "$role" "$rank"
+if [[ $option == --check ]]; then
+    printf 'Local file checks only. No install or network changes.\n'
+    if [[ ! -d $runtime || ! -d $overlay ]]; then
+        printf 'To install, run bash setup.sh %s\n' "$role"
+    fi
+fi
+bridge=$(ipconfig getifaddr bridge0 2>/dev/null || true)
+if [[ $bridge != 169.254.* ]]; then
+    printf 'Check the cable and Thunderbolt Bridge. Each Mac needs its own 169.254.x.x address.\n'
+    exit 0
+fi
+printf 'Give the other Mac this bridge0 address: %s\n' "$bridge"
+if [[ ! -d $runtime || ! -d $overlay ]]; then exit 0; fi
+if status=$("$python" -Bs "$overlay/launch.py" check 2>&1); then
+    printf '%s\n' "$status"
+else
+    printf 'Local RDMA check failed. %s\nTCP can still use the bridge. See README step 3.\n' "${status##*$'\n'}"
+fi
+printf 'For the TCP link test, start the worker first. Replace PEER with the other bridge address.\n'
+printf 'cd "$HOME/Applications/NemoRDMA"\n../NemoSplit/venv/bin/python -Bsu launch.py link %s PEER tcp\n' "$rank"
+printf 'Follow README steps 3–6 for the full comparison.\n'
