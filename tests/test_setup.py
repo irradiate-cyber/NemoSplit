@@ -1,5 +1,6 @@
 """Exercise the actual Bash wrapper with a disposable home and fake Mac tools."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -30,8 +31,12 @@ class Setup(unittest.TestCase):
         self.model = self.home / CHECKPOINT
         self.base = self.home / "Applications/NemoSplit"
         self.overlay = self.home / "Applications/NemoRDMA"
-        for name in ("config.json", "model.safetensors.index.json", "tokenizer.json", "model.safetensors"):
+        self.shards = [f"model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)]
+        for name in ("config.json", "tokenizer.json", *self.shards):
             write(self.model / name, "fixture")
+        write(self.model / "model.safetensors.index.json", json.dumps({
+            "metadata": {"total_size": 7 * len(self.shards)},
+            "weight_map": {f"layer.{i}.weight": name for i, name in enumerate(self.shards * 2)}}, indent=2))
         shutil.copyfile(ROOT / "setup.sh", self.root / "setup.sh")
         # The fixture never contains the actual downloader or any real runner.
         manifest = []
@@ -49,8 +54,12 @@ class Setup(unittest.TestCase):
 set -eu
 if [[ $1 == -f && $2 == "$PWD/extras/exo-lab/setup.zsh" && $# == 2 ]]; then
     [[ -e "$HOME/Applications/NemoRDMA/launch.py" && $(cat "$HOME/Applications/NemoSplit/rank.txt") == 0 ]] || exit 95
-    mkdir "$HOME/Applications/EXO-NemoLab"
+    lab="$HOME/Applications/EXO-NemoLab"
+    mkdir -p "$lab/deps"
     echo 'lab' >> "$HOME/calls"
+    if [[ -n "${FAIL_LAB:-}" ]]; then touch "$lab/upstream.tar.gz"; exit 93; fi
+    echo '#!/bin/bash' > "$lab/Start-EXO-Nemo.command"
+    chmod +x "$lab/Start-EXO-Nemo.command"
     exit 0
 fi
 [[ $1 == -f && $2 == runtime/setup.zsh && $# == 3 ]] || exit 90
@@ -106,8 +115,17 @@ chmod +x "$dest/venv/bin/python" "$dest/$launcher"
     def test_invalid_arguments_and_missing_weights(self):
         self.invoke("master", ok=False)
         self.invoke("controller", "--force", ok=False)
-        (self.model / "model.safetensors").unlink()
-        self.assertIn("No weight shards", self.invoke("worker", ok=False))
+        (self.model / self.shards[1]).unlink()
+        for args in (("worker",), ("worker", "--check")):
+            self.assertIn("1 of 3 weight files are missing", self.invoke(*args, ok=False))
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.home / "Applications").exists())
+
+    def test_truncated_or_unlisted_weights(self):
+        write(self.model / self.shards[2], "cut")
+        self.assertIn("Found 17 of 21 bytes", self.invoke("worker", ok=False))
+        write(self.model / "model.safetensors.index.json", "{}")
+        self.assertIn("No weight files listed", self.invoke("worker", ok=False))
         self.assertFalse((self.home / "calls").exists())
 
     def test_bad_checksum(self):
@@ -131,15 +149,45 @@ chmod +x "$dest/venv/bin/python" "$dest/$launcher"
         self.assertFalse((self.home / "calls").exists())
         self.invoke("controller", "--with-exo-lab")
         self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
-        self.invoke("controller", "--with-exo-lab", ok=False)
-        self.invoke("controller")
+        self.assertIn("without the add-on", self.invoke("controller", "--with-exo-lab", ok=False))
+        self.assertNotIn("incomplete", self.invoke("controller"))
         self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
 
     def test_existing_lab_blocks_before_install(self):
         write(self.home / "Applications/EXO-NemoLab/old.txt", "previous")
-        self.assertIn("without the add-on", self.invoke("controller", "--with-exo-lab", ok=False))
+        self.assertIn("EXO-NemoLab is incomplete", self.invoke("controller", "--with-exo-lab", ok=False))
         self.assertFalse(self.base.exists())
         self.assertFalse(self.overlay.exists())
+        self.assertEqual((self.home / "Applications/EXO-NemoLab/old.txt").read_text(), "previous")
+
+    def move_aside(self, report):
+        """Run the exact command that setup printed."""
+        (command,) = [s.strip() for s in report.splitlines() if s.startswith("  mv ")]
+        subprocess.run([str(BASH), "--noprofile", "--norc", "-c", command], cwd=self.root, check=True, timeout=35)
+
+    def test_recover_from_failed_lab(self):
+        self.invoke("controller", "--with-exo-lab", FAIL_LAB="1", ok=False)
+        self.assertIn("Warning. EXO NemoLab", self.invoke("controller"))
+        self.move_aside(self.invoke("controller", "--with-exo-lab", ok=False))
+        self.assertEqual(len(list(self.home.glob("Applications/EXO-NemoLab.old-*/upstream.tar.gz"))), 1)
+        self.invoke("controller", "--with-exo-lab")
+        self.assertNotIn("incomplete", self.invoke("controller"))
+        self.assertEqual((self.home / "calls").read_text(), "controller\nlab\nlab\n")
+
+    def test_recover_from_failed_runtime(self):
+        write(self.base / ".setup/uv.tar.gz", "partial")
+        self.move_aside(self.invoke("worker", ok=False))
+        self.assertIn("rank 1", self.invoke("worker"))
+
+    def test_update_keeps_results(self):
+        self.invoke("worker")
+        write(self.overlay / "launch.py", "earlier version")
+        write(self.overlay / "results/pair01-tcp.jsonl", "mine")
+        self.move_aside(self.invoke("worker", ok=False))
+        self.invoke("worker")
+        (saved,) = self.home.glob("Applications/NemoRDMA.old-*/results/pair01-tcp.jsonl")
+        self.assertEqual(saved.read_text(), "mine")
+        self.assertEqual((self.home / "calls").read_text(), "worker\n")
 
     def test_modified_installation_preserved(self):
         self.invoke("worker")

@@ -25,6 +25,22 @@ The Safari request above generated 76 tokens at **18.53 tok/s**. [See the contro
 ~/.lmstudio/models/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp
 ```
 
+To download it, [install the Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) and run this on each Mac. The command pins one revision so both Macs get the same files. If a download stops early, run it again.
+
+```zsh
+hf download mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp \
+  --revision 61c1d01de54b593656b7120aadff1bf0b321c20f \
+  --local-dir "$HOME/.lmstudio/models/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+```
+
+**Did you download the model before December 22, 2026?** Two weight files were replaced that day. The old and new files have the same names, sizes and layout, so setup can't tell them apart. Run this in the model folder on both Macs.
+
+```zsh
+shasum -a 256 model-00001-of-00012.safetensors
+```
+
+The pinned revision starts with `389da715`. The older one starts with `a6df73fe`. If either Mac has the older file, run the download command on that Mac.
+
 ## 1. Enable RDMA on both Macs
 
 For TCP only, skip this step. Save work and restart one Mac at a time. Keep a display and keyboard handy for the first sign-in. On our pair, searching System Settings for **RDMA** opened **Privacy & Security → Developer Tools → RDMA over Thunderbolt**. Turn it on, choose **Turn On & Restart**, then verify the switch stayed on. [Watch Apple demonstrate the switch at 7:11](https://developer.apple.com/videos/play/wwdc2026/233/?time=431).
@@ -51,9 +67,15 @@ Run **one command on each Mac** from the checkout root. Choose the last row for 
 | Controller, rank 0 | `bash setup.sh controller` |
 | Controller, rank 0 with EXO NemoLab | `bash setup.sh controller --with-exo-lab` |
 
-Setup verifies `SHA256SUMS` and checks the default model folder above. It downloads uv, Python, pinned packages and oMLX for a private runtime under `~/Applications/NemoSplit` and installs the benchmark scripts under `~/Applications/NemoRDMA`. It reuses matching installations and stops on conflicting files. The optional lab creates `~/Applications/EXO-NemoLab` and stops if that path exists. Setup leaves network settings alone and starts no listeners.
+Setup verifies `SHA256SUMS` and checks that the default model folder above has every weight file. It downloads uv, Python, pinned packages and oMLX for a private runtime under `~/Applications/NemoSplit` and installs the benchmark scripts under `~/Applications/NemoRDMA`. It reuses matching installations and stops on conflicting files. The optional lab creates `~/Applications/EXO-NemoLab` and stops if that path exists. Setup leaves network settings alone and starts no listeners.
 
-Check that both fresh installs printed matching layout digests and verified Metal. For the standalone comparison, continue with steps 3–6. The generated `.command` launchers use TCP only. For the web panel, follow the [lab startup guide](extras/exo-lab/README.md#start-a-session). The separate `launch.py exo` command targets an experimental EXO-Native fork outside this package.
+Check that both fresh installs printed matching layout digests and verified Metal. For the standalone comparison, continue with steps 3–6. The generated `.command` launchers use TCP only. For the web panel, follow the [lab startup guide](extras/exo-lab/README.md#start-a-session).
+
+### If setup stops
+
+Setup never deletes or overwrites an earlier installation. If it finds an incomplete or different one, it prints a `mv` command that moves the folder aside. Run that command, then run the same setup command again. You'll also see this when you update from an earlier version of NemoSplit. Benchmark results stay in the `results` folder inside the moved `NemoRDMA` folder.
+
+If the EXO lab was the part that stopped, move only `~/Applications/EXO-NemoLab`, then rerun `bash setup.sh controller --with-exo-lab`. The main runtime is reused.
 
 ### Query from another computer
 

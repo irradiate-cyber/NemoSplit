@@ -39,7 +39,11 @@ if [[ ! -d "$HOME/Applications" ]]; then
     mkdir "$HOME/Applications"
 fi
 mkdir -m 700 "$dest" || die "Cannot create $dest exclusively."
-trap 'printf "Setup stopped. Inspect the incomplete folder before retrying.\n%s\n" "$dest" >&2' EXIT
+stopped() {
+    printf 'Setup stopped. %s is incomplete. Move it aside before retrying.\n' "$dest" >&2
+    printf '  mv "%s" "%s.old-$(date +%%Y%%m%%d-%%H%%M%%S)"\n' "$dest" "$dest" >&2
+}
+trap stopped EXIT
 cd -- "$dest"
 mkdir .setup
 cp "$src/split.py" "$src/weights.py" "$src/wire.py" .

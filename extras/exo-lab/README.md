@@ -10,7 +10,7 @@ Follow the [two-Mac setup](../../README.md) first. For a fresh controller, run `
 zsh -f extras/exo-lab/setup.zsh
 ```
 
-Use the default model folder on the controller, `~/.lmstudio/models/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`. Both Macs need the same complete checkpoint. Setup verifies the local files, downloads pinned EXO source and uv, installs additional Python wheels into the lab folder and checks the card and route imports. It leaves any existing `~/Applications/EXO-NemoLab` directory untouched. An interrupted setup may leave a partial directory. Inspect and move it aside before retrying.
+Use the default model folder on the controller, `~/.lmstudio/models/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`. Both Macs need the same complete checkpoint. Setup verifies the local files, downloads pinned EXO source and uv, installs additional Python wheels into the lab folder and checks the card and route imports. It leaves any existing `~/Applications/EXO-NemoLab` directory untouched. An interrupted setup may leave a partial directory. Setup prints the command to move it aside before you retry.
 
 ## Start a session
 

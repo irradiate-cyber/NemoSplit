@@ -4,6 +4,11 @@ set -euo pipefail
 umask 077
 
 fail() { printf 'Setup stopped. %s\n' "$*" >&2; exit 1; }
+# Print the command rather than moving anything. The folder may hold results or edits.
+aside() {
+    printf 'Nothing was deleted. Move the folder aside, then run setup again.\n'
+    printf '  mv "%s" "%s.old-$(date +%%Y%%m%%d-%%H%%M%%S)"' "$1" "$1"
+}
 usage() {
     printf '%s\n' 'Usage: bash setup.sh worker|controller [--check]' \
         '       bash setup.sh controller --with-exo-lab'
@@ -32,8 +37,22 @@ modules=(runner/{benchmark,compare,compare_long,fabric,launch,long20,split,weigh
 
 # Require a manifest entry for every file used. Ignore extra local Python files.
 sources=(runtime/{setup.zsh,requirements.txt,split.py,weights.py,wire.py} "${modules[@]}")
+# The lab installer removes its downloads only after its final check passes.
+lab_state() {
+    if [[ ! -e $lab && ! -L $lab ]]; then
+        echo absent
+    elif [[ -x $lab/Start-EXO-Nemo.command && -d $lab/deps && ! -e $lab/upstream.tar.gz &&
+            ! -e $lab/uv.tar.gz && ! -e $lab/uv ]]; then
+        echo ready
+    else
+        echo incomplete
+    fi
+}
 if [[ $option == --with-exo-lab ]]; then
-    [[ ! -e $lab && ! -L $lab ]] || fail "Existing $lab. Run bash setup.sh controller without the add-on."
+    case "$(lab_state)" in
+        ready) fail "EXO NemoLab is already in $lab. Run bash setup.sh controller without the add-on." ;;
+        incomplete) fail "EXO NemoLab in $lab is incomplete. $(aside "$lab")" ;;
+    esac
     sources+=(extras/exo-lab/setup.zsh)
 fi
 manifest=$(awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ && substr($0,65,2)=="  " { print substr($0,67) }' SHA256SUMS)
@@ -47,7 +66,23 @@ model=$(cd -P -- "$model" && pwd -P)
 for f in config.json tokenizer.json model.safetensors.index.json; do
     [[ -f $model/$f && -r $model/$f ]] || fail "Missing $model/$f"
 done
-compgen -G "$model/*.safetensors" >/dev/null || fail "No weight shards in $model"
+# An interrupted download can leave gaps. Catch them before installing anything.
+index="$model/model.safetensors.index.json"
+shards=$(grep -o '"[^"/]*\.safetensors"' "$index" | tr -d '"' | sort -u || true)
+[[ -n $shards ]] || fail "No weight files listed in $index"
+count=0 absent=0 bytes=0
+while IFS= read -r f; do
+    count=$((count + 1))
+    if [[ -s $model/$f ]]; then
+        bytes=$((bytes + $(wc -c < "$model/$f")))
+    else
+        absent=$((absent + 1))
+    fi
+done <<< "$shards"
+[[ $absent == 0 ]] || fail "Incomplete model. $absent of $count weight files are missing from $model. Run the README download command again."
+total=$(grep -o '"total_size"[^0-9]*[0-9]*' "$index" | grep -o '[0-9]*$' || true)
+[[ -z $total || $bytes -ge $total ]] ||
+    fail "Incomplete model. Found $bytes of $total bytes in $model. Run the README download command again."
 
 for dir in "$HOME/Applications" "$runtime" "$overlay"; do
     [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || fail "Inspect the existing path $dir"
@@ -58,13 +93,13 @@ check_files() {
     for src in "$@"; do
         file="$target/${src##*/}"
         [[ -f $file && ! -L $file ]] && cmp -s "$src" "$file" ||
-            fail "Missing or different file $file. Existing files left alone."
+            fail "Missing or different file $file. $(aside "$target")"
     done
 }
 check_runtime() {
     [[ ! -e $runtime/.setup && -x $python &&
        -f $runtime/rank.txt && -f $runtime/model-dir.txt ]] ||
-        fail "Incomplete or different installation in $runtime. Inspect it before retrying."
+        fail "Incomplete or different installation in $runtime. $(aside "$runtime")"
     [[ $(cat "$runtime/rank.txt") == "$rank" ]] || fail 'Installed role differs. Check worker or controller.'
     [[ -x $runtime/$launcher ]] || fail "Incomplete installation. Missing $launcher."
     [[ $(cat "$runtime/model-dir.txt") == "$model" ]] || fail 'Installed checkpoint path differs.'
@@ -91,6 +126,10 @@ if [[ $option == --with-exo-lab ]]; then
 fi
 
 printf '%s (rank %s)\n' "$role" "$rank"
+if [[ $role == controller && $(lab_state) == incomplete ]]; then
+    printf 'Warning. EXO NemoLab in %s is incomplete and may not start. %s\n' "$lab" "$(aside "$lab")"
+    printf 'To reinstall it, run bash setup.sh controller --with-exo-lab\n'
+fi
 if [[ $option == --check ]]; then
     printf 'Local file checks only. No install or network changes.\n'
     if [[ ! -d $runtime || ! -d $overlay ]]; then
