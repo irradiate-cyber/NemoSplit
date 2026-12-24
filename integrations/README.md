@@ -5,7 +5,7 @@ The two patch files in this directory contain the changes we submitted upstream,
 | Project | PR and revision | Evidence |
 | --- | --- | --- |
 | oMLX | [#6981](https://github.com/jundot/omlx/pull/6981) · [72fcdb6](https://github.com/irradiate-cyber/omlx/tree/72fcdb6a86802adc1cce42e47039ad80d804f164) | [64K dashboard API trials](../benchmarks/dashboard/README.md) ran on `63b80ab`. The next commit changed only tests. |
-| EXO | [#2656](https://github.com/exo-explore/exo/pull/2656) · [0d6e4b0](https://github.com/irradiate-cyber/exo/tree/0d6e4b0e07717c754ad9d8586d450e0277e50303) | [Two-Mac decoder test](../benchmarks/exo-native/README.md). [EXO Lab](../extras/exo-lab/README.md) has a separate installer and runtime. |
+| EXO | [#2656](https://github.com/exo-explore/exo/pull/2656) · [d98e83c](https://github.com/irradiate-cyber/exo/tree/d98e83c6292b36a228700f3d1b6f86de9a9c6865) | [Two-Mac decoder test](../benchmarks/exo-native/README.md). [EXO Lab](../extras/exo-lab/README.md) has a separate installer and runtime. |
 
 ## Install on each Mac
 
@@ -39,7 +39,7 @@ Run the command for your selected build. The oMLX command is an offline planning
 ```
 
 ```bash
-"$HOME/Applications/NemoSplit-Forks/exo-0d6e4b0e0771/.venv/bin/exo" --version
+"$HOME/Applications/NemoSplit-Forks/exo-d98e83c6292b/.venv/bin/exo" --version
 ```
 
 Review network settings before launching either server. EXO can bind its API on all interfaces and use LAN discovery. oMLX pairing and worker startup can use SSH and write to the login account’s cluster configuration. Use the [oMLX trial notes](../benchmarks/dashboard/README.md) for the tested settings. For the direct EXO trial, the installed checkout can replace the clone step in the [test guide](../benchmarks/exo-native/README.md).

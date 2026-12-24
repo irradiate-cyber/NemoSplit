@@ -1354,10 +1354,10 @@ index 0000000000000000000000000000000000000000..3b9cb19eea0d38eb19d4a8d6d50377d7
 +)
 diff --git a/src/exo/worker/engines/mlx/models/mistral_large5/tests/bridge.py b/src/exo/worker/engines/mlx/models/mistral_large5/tests/bridge.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e49baa9c4
+index 0000000000000000000000000000000000000000..6fb46324febd08d273e3d23ae73a1e016f4da7b1
 --- /dev/null
 +++ b/src/exo/worker/engines/mlx/models/mistral_large5/tests/bridge.py
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,370 @@
 +"""Opt-in, two-Mac test of the text decoder and its MLX ring boundary.
 +
 +Run once on each Mac from the repo root, with matching host order and port.
@@ -1369,6 +1369,12 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +Use --long on both ranks for fresh-cache retrieval at 8192, 16384, 32768 and
 +65536 formatted input tokens. The default is a short arithmetic smoke test.
 +The EXO pipeline wrapper test lives in test_mistral_large5.py.
++
++The default strict guard stops on any new host swapout. On both Macs,
++--memory-guard process keeps loading strict, then permits up to 16 MiB of
++system swapouts in at most two sampling intervals across all prompts. It
++requires normal pressure, at least 2 GB estimated inference headroom and
++no new task swap-ins. It cannot establish which task owned swapped pages.
 +"""
 +
 +import argparse
@@ -1394,6 +1400,7 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +
 +from ..loading import materialize_endpoints, plan_stage
 +from ..model import Cache, Model
++from .memory_guard import MemoryGuard
 +
 +_PROMPT = "Two Macs each run 20 different layers of one model. No layers overlap. How many layers run in total? Answer in one sentence and show the calculation."
 +_CHUNK_SIZE = 128
@@ -1419,6 +1426,7 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    rank: int
 +    load_only: bool
 +    long: bool
++    memory_guard: str
 +
 +
 +def _digest(tokens: list[int]) -> bytes:
@@ -1455,36 +1463,6 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +            raise ValueError(f"Retrieval prompt mismatch at {length} tokens")
 +        prompts.append(tokens)
 +    return prompts
-+
-+
-+def _check_memory(initial_swapouts: int | None = None, required: int = 0) -> int:
-+    raw = subprocess.check_output(["/usr/bin/vm_stat"], text=True)
-+    page = re.search(r"page size of (\d+) bytes", raw)
-+    if not page:
-+        raise RuntimeError("Unknown vm_stat output")
-+    stats = {
-+        entry[1]: int(entry[2])
-+        for entry in re.finditer(r"^([^:\n]+):\s+(\d+)\.", raw, re.MULTILINE)
-+    }
-+    available = int(page[1]) * sum(
-+        stats[name] for name in ("Pages free", "File-backed pages", "Pages purgeable")
-+    )
-+    pressure = int(
-+        subprocess.check_output(
-+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True
-+        )
-+    )
-+    swapouts = stats["Swapouts"]
-+    if (
-+        pressure != 1
-+        or available < required
-+        or (initial_swapouts is not None and initial_swapouts != swapouts)
-+    ):
-+        raise MemoryError(
-+            f"Stopped at {available:,} available bytes, pressure {pressure}, "
-+            f"swapouts {initial_swapouts} -> {swapouts}"
-+        )
-+    return swapouts
 +
 +
 +def _ring(options: Options) -> mx.distributed.Group:
@@ -1530,15 +1508,15 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    return loaded, planned
 +
 +
-+def _materialize(model: Model, swapouts: int) -> None:
-+    _check_memory(swapouts)
++def _materialize(model: Model, guard: MemoryGuard) -> None:
++    guard.check()
 +    materialize_endpoints(model)
-+    _check_memory(swapouts)
++    guard.check()
 +    for i, layer in enumerate(model.layers, 1):
-+        _check_memory(swapouts)
++        guard.check()
 +        mx.eval(layer.parameters())
 +        mx.clear_cache()
-+        _check_memory(swapouts)
++        guard.check()
 +        if i % 5 == 0:
 +            print(
 +                f"Loaded {i}/20 layers, MLX active {mx.get_active_memory():,} bytes",
@@ -1606,6 +1584,9 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    parser.add_argument("--rank", type=int, choices=[0, 1], required=True)
 +    parser.add_argument("--hosts", type=IPv4Address, nargs=2, required=True)
 +    parser.add_argument("--port", type=int, required=True)
++    parser.add_argument(
++        "--memory-guard", choices=("strict", "process"), default="strict"
++    )
 +    mode = parser.add_mutually_exclusive_group()
 +    mode.add_argument("--load-only", action="store_true")
 +    mode.add_argument("--long", action="store_true")
@@ -1613,13 +1594,16 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    signal.alarm(360)
 +    os.environ["HF_HUB_OFFLINE"] = "1"
 +    mx.set_cache_limit(64 * 1024 * 1024)
-+    swapouts = _check_memory(required=28_500_000_000)
++    guard = MemoryGuard(options.memory_guard)
 +    tokenizer = load_tokenizer(
 +        options.model, {"trust_remote_code": False, "local_files_only": True}
 +    )
 +    prompts = _prompts(tokenizer, long=options.long)
 +    group = None if options.load_only else _ring(options)
-+    _check_memory(swapouts)
++    if group is not None:
++        policy = f"guard-v1:{guard.mode}:long={options.long}".encode()
++        _agree(group, hashlib.sha256(policy).digest(), "test mode or memory guard")
++    guard.check()
 +    model, planned = _plan(options.model, options.rank, group)
 +    if not 26_400_000_000 < planned < 26_900_000_000:
 +        raise MemoryError(f"Unexpected oQ4e shard size {planned:,} bytes")
@@ -1632,17 +1616,30 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    print(f"Planned {planned:,} bytes, MLX wiring {budget:,} bytes", flush=True)
 +    previous = mx.set_wired_limit(budget)
 +    try:
-+        _materialize(model, swapouts)
++        _materialize(model, guard)
++        mx.synchronize()
++        guard.check()
 +        print(
 +            f"Rank {options.rank}, 20 layers loaded, MLX active {mx.get_active_memory():,} bytes",
 +            flush=True,
 +        )
 +        if group is not None:
++            _agree(group, b"loaded", "loading")
++            guard.begin_inference()
 +            if options.long:
 +                signal.alarm(1800)
 +            for tokens in prompts:
-+                _generate(model, options, swapouts, group, tokens, tokenizer)
-+            print("PASS 20/20, both ranks agreed, no new swapouts", flush=True)
++                _generate(model, options, guard, group, tokens, tokenizer)
++            mx.synchronize()
++            guard.check()
++            _agree(group, b"checked", "final guard")
++            print("Memory " + json.dumps(guard.metrics()), flush=True)
++            result = (
++                "no new swapouts"
++                if guard.mode == "strict"
++                else "process memory guard passed"
++            )
++            print(f"PASS 20/20, both ranks agreed, {result}", flush=True)
 +    finally:
 +        try:
 +            mx.synchronize()
@@ -1654,7 +1651,7 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +def _generate(
 +    model: Model,
 +    options: Options,
-+    swapouts: int,
++    guard: MemoryGuard,
 +    group: mx.distributed.Group,
 +    tokens: list[int],
 +    tokenizer: TokenizerWrapper,
@@ -1664,21 +1661,21 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    mx.clear_cache()
 +    mx.reset_peak_memory()
 +    input_hash = _digest(tokens)
-+    _check_memory(swapouts)
++    guard.check()
 +    _agree(group, input_hash, "prompt")
 +    started = time.monotonic()
 +    position = 0
 +    while len(tokens) - position > _CHUNK_SIZE:
 +        _forward(model, cache, tokens[position : position + _CHUNK_SIZE], group)
 +        position += _CHUNK_SIZE
-+        _check_memory(swapouts)
++        guard.check()
 +        if position % 4096 == 0:
 +            print(f"Prefill {position}/{len(tokens)}", flush=True)
 +    generated = [_step(model, cache, tokens[position:], group)]
 +    first = time.monotonic()
 +    while generated[-1] != 2 and len(generated) < 128:
 +        if len(generated) % 16 == 0:
-+            _check_memory(swapouts)
++            guard.check()
 +        generated.append(_step(model, cache, generated[-1:], group))
 +    elapsed = time.monotonic() - first
 +    peak = mx.get_peak_memory()
@@ -1700,7 +1697,7 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +    ]
 +    aligned = bool(offsets) and set(offsets) == {len(tokens) + len(generated) - 1}
 +    output_hash = _digest(generated)
-+    after = _check_memory(swapouts)
++    guard.check()
 +    print(
 +        json.dumps(
 +            {
@@ -1717,7 +1714,7 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +                "decode_s": elapsed,
 +                "decode_tps": (len(generated) - 1) / elapsed if elapsed else None,
 +                "peak_bytes": peak,
-+                "swapouts": after - swapouts,
++                **guard.metrics(),
 +            }
 +        ),
 +        flush=True,
@@ -1731,6 +1728,418 @@ index 0000000000000000000000000000000000000000..72126d854d487fd858735acfd8e3839e
 +
 +if __name__ == "__main__":
 +    main()
+diff --git a/src/exo/worker/engines/mlx/models/mistral_large5/tests/memory_guard.py b/src/exo/worker/engines/mlx/models/mistral_large5/tests/memory_guard.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..32748cc49113379d033b58bfa2d3c17c1c8e1df5
+--- /dev/null
++++ b/src/exo/worker/engines/mlx/models/mistral_large5/tests/memory_guard.py
+@@ -0,0 +1,186 @@
++"""Sample macOS host and optional worker counters for the two-Mac test."""
++
++import ctypes
++import re
++import subprocess
++import sys
++from collections.abc import Callable
++from dataclasses import dataclass, replace
++
++_MAX_SWAP_BYTES = 16 * 1024 * 1024
++_MIN_HEADROOM = 2_000_000_000
++
++
++@dataclass(frozen=True)
++class Sample:
++    page_size: int
++    available: int
++    pressure: int
++    swapouts: int  # Host pages since boot.
++    worker_swapins: int | None  # Task ledger bytes since launch.
++
++
++def _parse_host(raw: str, pressure: int) -> Sample:
++    pages = [int(m[1]) for m in re.finditer(r"page size of (\d+) bytes", raw)]
++    if len(pages) != 1 or pages[0] not in (4096, 16384):
++        raise RuntimeError("Unknown vm_stat page size")
++    page = pages[0]
++
++    def counter(name: str) -> int:
++        values = list(
++            re.finditer(rf"^{re.escape(name)}:[ \t]+(\d+)\.[ \t]*$", raw, re.M)
++        )
++        if len(values) != 1:
++            raise RuntimeError(f"Missing or ambiguous vm_stat counter {name}")
++        return int(values[0][1])
++
++    available = page * sum(
++        counter(name) for name in ("Pages free", "File-backed pages", "Pages purgeable")
++    )
++    return Sample(page, available, pressure, counter("Swapouts"), None)
++
++
++def _decode_task(data: bytes, page_size: int) -> int:
++    if len(data) != 356 or int.from_bytes(data[12:16], "little") != page_size:
++        raise RuntimeError("Task size or page size mismatch")
++    return int.from_bytes(data[348:356], "little", signed=True)
++
++
++def _task_swapins(page_size: int) -> int:
++    # XNU mach/task_info.h, TASK_VM_INFO flavor 22. Ask only for the 4-byte
++    # packed revision 6 prefix (89 natural_t words), not the latest SDK size.
++    # This is a count of logical bytes credited to this process. It cannot
++    # identify an outgoing page's owner or attribute a page to model weights.
++    if sys.platform != "darwin" or sys.byteorder != "little":
++        raise RuntimeError("Worker accounting requires little-endian macOS")
++    lib = ctypes.CDLL(None)
++    task = ctypes.c_uint32.in_dll(lib, "mach_task_self_")
++    get_info = lib.task_info
++    get_info.restype = ctypes.c_int
++    get_info.argtypes = [
++        ctypes.c_uint32,
++        ctypes.c_int,
++        ctypes.c_void_p,
++        ctypes.POINTER(ctypes.c_uint32),
++    ]
++    words = ctypes.c_uint32(89)
++    buf = ctypes.create_string_buffer(89 * 4)
++    if get_info(task, 22, buf, ctypes.byref(words)) != 0 or words.value != 89:
++        raise RuntimeError("TASK_VM_INFO revision 6 unavailable")
++    return _decode_task(buf.raw, page_size)
++
++
++def _sample(process: bool) -> Sample:
++    raw = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=3)
++    pressure = subprocess.check_output(
++        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
++        text=True,
++        timeout=3,
++    )
++    host = _parse_host(raw, int(pressure))
++    if process:
++        return replace(host, worker_swapins=_task_swapins(host.page_size))
++    return host
++
++
++class MemoryGuard:
++    """One baseline per rank, shared by loading and all prompts."""
++
++    def __init__(
++        self, mode: str = "strict", *, read: Callable[[], Sample] | None = None
++    ) -> None:
++        if mode not in ("strict", "process"):
++            raise ValueError("Unknown memory guard")
++        self.mode = mode
++        self._read = read or (lambda: _sample(mode == "process"))
++        self._inference = False
++        self._events = 0
++        self._initial = self._snapshot()
++        self._last: Sample = self._initial
++        self._minimum = self._initial.available
++        if self._minimum < 28_500_000_000:
++            raise MemoryError(f"Insufficient startup memory: {self._minimum:,} bytes")
++
++    def _snapshot(self) -> Sample:
++        try:
++            state = self._read()
++        except (OSError, ValueError, subprocess.SubprocessError, AttributeError) as exc:
++            raise RuntimeError("Cannot read macOS memory counters") from exc
++        worker = state.worker_swapins
++        if (
++            state.page_size not in (4096, 16384)
++            or state.swapouts < 0
++            or state.available < 0
++            or (self.mode == "process" and worker is None)
++            or (worker is not None and worker < 0)
++        ):
++            raise RuntimeError("Invalid memory counters")
++        if state.pressure != 1:
++            raise MemoryError(f"Stopped at elevated or unknown pressure: {state}")
++        return state
++
++    def begin_inference(self) -> None:
++        if self._inference:
++            raise RuntimeError("Inference already started")
++        self.check()
++        self._inference = True
++        self._check_headroom(self._last)
++
++    def _check_headroom(self, state: Sample) -> None:
++        if (
++            self.mode == "process"
++            and self._inference
++            and state.available < _MIN_HEADROOM
++        ):
++            raise MemoryError(f"Low inference headroom: {state}")
++
++    def check(self) -> None:
++        state = self._snapshot()
++        if (
++            state.page_size != self._last.page_size
++            or state.swapouts < self._last.swapouts
++            or (state.worker_swapins or 0) < (self._last.worker_swapins or 0)
++        ):
++            raise RuntimeError("Memory counters changed units or regressed")
++        self._check_headroom(state)
++        if (
++            self.mode == "process"
++            and state.worker_swapins != self._initial.worker_swapins
++        ):
++            raise MemoryError(
++                f"Worker swap-in bytes rose from {self._initial.worker_swapins}: {state}"
++            )
++        if state.swapouts > self._last.swapouts:
++            self._events += 1
++            total = (state.swapouts - self._initial.swapouts) * state.page_size
++            message = (
++                f"System swapouts {self._initial.swapouts} -> {state.swapouts}, "
++                f"{total:,} bytes in {self._events} sample intervals, "
++                f"{state.available:,} available bytes, pressure {state.pressure}, "
++                f"worker swap-in counter {state.worker_swapins}"
++            )
++            if (
++                not self._inference
++                or self.mode == "strict"
++                or total > _MAX_SWAP_BYTES
++                or self._events >= 3
++            ):
++                raise MemoryError(message)
++            print(message, flush=True)
++        self._last = state
++        self._minimum = min(self._minimum, state.available)
++
++    def metrics(self) -> dict[str, int | str | None]:
++        pages = self._last.swapouts - self._initial.swapouts
++        worker = self._last.worker_swapins
++        return {
++            "memory_guard": self.mode,
++            "swapouts": pages,
++            "page_size": self._last.page_size,
++            "system_swapout_bytes": pages * self._last.page_size,
++            "worker_swapin_bytes": (
++                None if worker is None else worker - (self._initial.worker_swapins or 0)
++            ),
++            "swap_events": self._events,
++            "minimum_available_bytes": self._minimum,
++        }
+diff --git a/src/exo/worker/engines/mlx/models/mistral_large5/tests/test_memory_guard.py b/src/exo/worker/engines/mlx/models/mistral_large5/tests/test_memory_guard.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..86c8823f923155ec48508ff4845aa91a927b6aba
+--- /dev/null
++++ b/src/exo/worker/engines/mlx/models/mistral_large5/tests/test_memory_guard.py
+@@ -0,0 +1,214 @@
++"""Deterministic bridge memory checks with no host or model dependencies."""
++
++from collections.abc import Callable
++
++import pytest
++
++from exo.worker.engines.mlx.models.mistral_large5.tests.memory_guard import (
++    MemoryGuard,
++    Sample,
++    _decode_task,  # pyright: ignore[reportPrivateUsage]
++    _parse_host,  # pyright: ignore[reportPrivateUsage]
++)
++
++_START = 28_500_000_000
++_FLOOR = 2_000_000_000
++_LIMIT = 16 * 1024**2
++_VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
++Pages free:                      10.
++Pages active:                   900.
++File-backed pages:               20.
++Pages purgeable:                  3.
++Swapouts:                        42.
++"""
++
++
++def _read(*samples: Sample) -> Callable[[], Sample]:
++    return iter(samples).__next__
++
++
++def _sample(
++    swaps: int = 100,
++    *,
++    page: int = 16384,
++    available: int = _START,
++    pressure: int = 1,
++    worker: int | None = 16384,
++) -> Sample:
++    return Sample(page, available, pressure, swaps, worker)
++
++
++def test_parse_host_uses_only_reclaimable_pages() -> None:
++    assert _parse_host(_VM_STAT, 2) == Sample(16384, 33 * 16384, 2, 42, None)
++
++
++def test_task_vm_info_rev6_uses_full_ledger_and_validates_layout() -> None:
++    raw = bytearray(356)
++    raw[12:16] = (16384).to_bytes(4, "little")
++    raw[344:348] = (19).to_bytes(4, "little")  # Decompressions are independent.
++    raw[348:356] = (2**34 + 16384).to_bytes(8, "little")
++    assert _decode_task(bytes(raw), 16384) == 2**34 + 16384
++    with pytest.raises(RuntimeError):
++        _decode_task(bytes(raw[:348]), 16384)
++    with pytest.raises(RuntimeError):
++        _decode_task(bytes(raw), 4096)
++
++
++@pytest.mark.parametrize("pages", [96, 4, 576])
++def test_isolated_host_swapout_after_load(pages: int) -> None:
++    guard = MemoryGuard(
++        "process", read=_read(_sample(), _sample(), _sample(100 + pages))
++    )
++    guard.begin_inference()
++    guard.check()
++    assert guard.metrics()["system_swapout_bytes"] == pages * 16384
++    assert guard.metrics()["worker_swapin_bytes"] == 0
++    with pytest.raises(RuntimeError):
++        guard.begin_inference()
++
++
++@pytest.mark.parametrize(
++    "raw",
++    [
++        _VM_STAT.replace("page size", "unknown"),
++        _VM_STAT.replace("16384", "8192"),
++        _VM_STAT.replace("42.", "-1."),
++        _VM_STAT.replace("Pages purgeable", "Missing"),
++        _VM_STAT + "Swapouts: 42.\n",
++    ],
++)
++def test_malformed_host_sample(raw: str) -> None:
++    with pytest.raises(RuntimeError):
++        _parse_host(raw, 1)
++
++
++def test_invalid_mode() -> None:
++    with pytest.raises(ValueError):
++        MemoryGuard("disabled", read=_read(_sample()))
++
++
++def test_failed_sample_stops_the_run() -> None:
++    def unavailable() -> Sample:
++        raise OSError("no reading")
++
++    with pytest.raises(RuntimeError):
++        MemoryGuard(read=unavailable)
++
++
++@pytest.mark.parametrize("mode", ["strict", "process"])
++def test_startup_and_pressure_checks(mode: str) -> None:
++    with pytest.raises(MemoryError):
++        MemoryGuard(mode, read=_read(_sample(available=_START - 1)))
++    with pytest.raises(MemoryError):
++        MemoryGuard(mode, read=_read(_sample(pressure=2)))
++    guard = MemoryGuard(mode, read=_read(_sample(), _sample(), _sample(pressure=2)))
++    guard.begin_inference()
++    with pytest.raises(MemoryError):
++        guard.check()
++
++
++def test_strict_is_default_and_never_allows_new_swapouts() -> None:
++    base = _sample(worker=None)
++    guard = MemoryGuard(read=_read(base, base, _sample(101, worker=None)))
++    guard.begin_inference()
++    assert guard.metrics()["memory_guard"] == "strict"
++    assert guard.metrics()["worker_swapin_bytes"] is None
++    with pytest.raises(MemoryError):
++        guard.check()
++
++
++@pytest.mark.parametrize(
++    ("mode", "bad"),
++    [
++        ("strict", _sample(101)),
++        ("process", _sample(101)),
++        ("process", _sample(worker=16385)),
++    ],
++)
++def test_stays_strict_through_last_load_sample(mode: str, bad: Sample) -> None:
++    guard = MemoryGuard(mode, read=_read(_sample(), bad))
++    with pytest.raises(MemoryError):
++        guard.check()
++    guard = MemoryGuard(mode, read=_read(_sample(), bad))
++    with pytest.raises(MemoryError):
++        guard.begin_inference()
++
++
++def test_headroom_is_checked_at_inference_start() -> None:
++    guard = MemoryGuard("process", read=_read(_sample(), _sample(available=_FLOOR - 1)))
++    with pytest.raises(MemoryError):
++        guard.begin_inference()
++
++
++@pytest.mark.parametrize("page", [4096, 16384])
++def test_cumulative_swapout_bytes(page: int) -> None:
++    pages = _LIMIT // page
++    base = _sample(page=page)
++    loaded = _sample(page=page, available=_FLOOR)
++    limit = _sample(100 + pages, page=page, available=_FLOOR + 1)
++    guard = MemoryGuard(
++        "process", read=_read(base, loaded, limit, _sample(101 + pages, page=page))
++    )
++    guard.begin_inference()
++    guard.check()
++    assert guard.metrics() == {
++        "memory_guard": "process",
++        "page_size": page,
++        "swapouts": pages,
++        "system_swapout_bytes": _LIMIT,
++        "worker_swapin_bytes": 0,
++        "swap_events": 1,
++        "minimum_available_bytes": _FLOOR,
++    }
++    with pytest.raises(MemoryError):
++        guard.check()
++
++
++def test_third_positive_interval_stops_even_after_quiet_samples() -> None:
++    guard = MemoryGuard(
++        "process", read=_read(*map(_sample, (100, 100, 102, 102, 103, 103, 104)))
++    )
++    guard.begin_inference()
++    for _ in range(4):
++        guard.check()
++    assert guard.metrics()["swap_events"] == 2
++    with pytest.raises(MemoryError):
++        guard.check()
++
++
++def test_counter_regression_above_baseline_still_fails() -> None:
++    guard = MemoryGuard(
++        "process", read=_read(_sample(), _sample(), _sample(103), _sample(102))
++    )
++    guard.begin_inference()
++    guard.check()
++    with pytest.raises(RuntimeError):
++        guard.check()
++
++
++@pytest.mark.parametrize("bad", [_sample(worker=16385), _sample(available=_FLOOR - 1)])
++def test_process_mode_stops_on_worker_swapin_or_low_headroom(bad: Sample) -> None:
++    guard = MemoryGuard("process", read=_read(_sample(), _sample(), bad))
++    guard.begin_inference()
++    with pytest.raises(MemoryError):
++        guard.check()
++
++
++@pytest.mark.parametrize(
++    "bad",
++    [
++        _sample(page=8192),
++        _sample(page=4096),
++        _sample(available=-1),
++        _sample(-1),
++        _sample(99),
++        _sample(worker=None),
++        _sample(worker=-1),
++        _sample(worker=16383),
++    ],
++)
++def test_process_mode_rejects_invalid_or_regressing_counters(bad: Sample) -> None:
++    guard = MemoryGuard("process", read=_read(_sample(), _sample(), bad))
++    guard.begin_inference()
++    with pytest.raises(RuntimeError):
++        guard.check()
 diff --git a/src/exo/worker/engines/mlx/models/mistral_large5/tests/test_mistral_large5.py b/src/exo/worker/engines/mlx/models/mistral_large5/tests/test_mistral_large5.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..87a65fdb035ce167d1d15195c08efd9d4f2de5c2
