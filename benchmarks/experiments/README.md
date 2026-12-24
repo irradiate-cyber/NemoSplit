@@ -4,7 +4,20 @@ With **8,192 input tokens**, overlapping work on successive prompt chunks cut me
 
 These are historical measurements from a **prototype** built around [NemoSplit 42242bf](https://github.com/irradiate-cyber/NemoSplit/tree/42242bfc8e8ec6663f53055a7752d6599cc48d0e). They predate the integrated controls and the packaged reproduction scripts below. The machines were 36 GiB M4 Max Mac Studios on macOS 27.3.1. Each used [NemoChonk Nano 95B oQ4e](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/61c1d01de54b593656b7120aadff1bf0b321c20f), MLX 0.32.5 and oMLX 0.8.8.
 
-## Time to first model token
+## Repeat with the integrated TCP runner
+
+The [d72f51c candidate](https://github.com/irradiate-cyber/NemoSplit/tree/d72f51c6001102224d06fc2f1fe6477af78d994c) passed both ranks of the full 15-trial run, including one warmup. The harness checked the retrieval answer and matched complete input and output token hashes across the two schedules at each length. Sampled system swapout counters held steady. Last-request MLX peaks were 26.78 GB and 26.81 GB. These are rounded terminal readings. The CSVs below describe the earlier prototype.
+
+| Formatted input | Serial TCP | Pipeline TCP | Change in wait | Trials per schedule |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.4392 s | 0.4519 s | 2.89% longer | 1 |
+| 129 | 0.5338 s | 0.4847 s | 9.20% shorter | 1 |
+| 2,049 | 7.1819 s | 3.3601 s | 53.21% shorter | 3 |
+| 8,192 | 29.6802 s | 13.0241 s | 56.12% shorter | 2 |
+
+These are time-to-first-token results on two 36 GiB M4 Max Macs with 20 layers each. A single-chunk prompt has no second chunk to overlap. The comparison uses TCP only and measures the first predicted ID. It says nothing about the time a buffered client takes to display that ID.
+
+## Prototype time to first model token
 
 | Formatted input | Serial TCP | Pipelined TCP | Less waiting | Trials per TCP schedule | One Mac with SSD |
 | ---: | ---: | ---: | ---: | ---: | ---: |

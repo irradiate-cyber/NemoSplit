@@ -211,6 +211,10 @@ def block_size(pos):
 
 
 def transfer(sock, stage, ids, offset, last, step):
+    # Keep just one pending prefill acknowledgement. Advance chunk B locally
+    # while the peer evaluates A, then drain A before handing over B. Both
+    # sides still evaluate all layers once, in order. Decode stays synchronous.
+    pipeline = step == 0 and getattr(stage, "prefill", "serial") == "pipeline"
     streams, shared = stage.advance(stage.embed(ids), None)
     lane = fabric.current(sock)
     if lane is not None:
@@ -219,10 +223,19 @@ def transfer(sock, stage, ids, offset, last, step):
         stage.verify(offset+len(ids))
         return token
     hdr, data = pack(streams, shared)
-    send(sock, dict(hdr, pos=offset, step=step, last=last), data)
-    reply, raw = recv(sock)
     end = offset + len(ids)
-    require(not raw and reply.get("next") == end and reply.get("step") == step, "Peer cache mismatch")
+    if pipeline and offset:
+        ack, raw = recv(sock)
+        require(not raw and ack == {"next": offset, "step": 0}
+                and type(ack["step"]) is int and type(ack["next"]) is int,
+                "Invalid prefill acknowledgement")
+    send(sock, dict(hdr, pos=offset, step=step, last=last), data)
+    if pipeline and not last:
+        stage.verify(end)
+        return None
+    reply, raw = recv(sock)
+    require(not raw and type(reply.get("next")) is int and type(reply.get("step")) is int
+            and reply["next"] == end and reply["step"] == step, "Peer cache mismatch")
     stage.verify(end)
     if not last:
         require("id" not in reply, "Premature decode")
@@ -438,6 +451,8 @@ def main(on_ready=None, link=None, argv=None):
     ap.add_argument("--transport", choices=("tcp","rdma"), default=os.getenv("NEMO_TRANSPORT","tcp"))
     ap.add_argument("--pair", metavar="ID", help="Matched five-run garden benchmark")
     ap.add_argument("--out", type=Path, default=Path("results"))
+    ap.add_argument("--prefill", choices=("serial", "pipeline"), default="serial",
+                    help="Overlap adjacent prompt chunks across the two stages")
     ap.add_argument("--model", type=Path, default=DEFAULT)
     ap.add_argument("--prompt", default="What is 17 times 23? Reply with just the integer.")
     ap.add_argument("--tokens", type=int, default=48)
@@ -456,12 +471,14 @@ def main(on_ready=None, link=None, argv=None):
     require(a.transport in ("tcp","rdma"), "Invalid transport")
     if a.pair is not None:
         require(a.run and not (a.interactive or a.file or a.capacity_test or a.recall or on_ready)
-                and a.tokens==128 and a.context==32768 and re.fullmatch(r"[A-Za-z0-9_-]{1,48}",a.pair),
+                and a.prefill == "serial" and a.tokens==128 and a.context==32768 and re.fullmatch(r"[A-Za-z0-9_-]{1,48}",a.pair),
                 "Use --run --tokens 128 --context 32768 --pair ID for the benchmark")
     if a.transport == "rdma":
+        require(a.prefill == "serial", "Pipelined prefill currently requires TCP")
         require(os.getenv("MLX_METAL_FAST_SYNCH","0") == "0", "Set EXO_FAST_SYNCH=false for JACCL")
         os.environ["MLX_METAL_FAST_SYNCH"]="0"
         print("Active RDMA adapter", fabric.discover(),flush=True)
+    require(not a.capacity_test or a.prefill == "serial", "Synthetic gaps require serial prefill")
     if a.probe:
         a.tokens = 3
     require(1 <= a.tokens <= MAX_OUT, "Token count outside the test range")
@@ -505,7 +522,7 @@ def main(on_ready=None, link=None, argv=None):
         print("Thunderbolt bridge connected", "probe" if a.probe else "40-layer run")
         a.versions, a.digest, a.runner = v, plan.digest, fabric.source_hash()
         match(sock, {"digest":plan.digest, "versions":v, "probe":a.probe, "steps":a.tokens, "protocol":fabric.PROTOCOL,
-                     "context":a.context, "synthetic":a.capacity_test, "pair":a.pair, "transport":a.transport,
+                     "context":a.context, "prefill":a.prefill, "synthetic":a.capacity_test, "pair":a.pair, "transport":a.transport,
                      "runner":a.runner, "recall":a.recall})
         print("Transport requested", a.transport, "runner", a.runner[:16],flush=True)
         with fabric.active(sock, a.transport, a.rank, mx):
@@ -522,6 +539,8 @@ def run_stage(sock, a, plan, cfg, tok, need, budget, on_ready):
         old = mx.set_wired_limit(min(budget, need))
         try:
             stage = Stage(plan, cfg, a.probe)
+            stage.prefill = a.prefill
+            print("Prompt prefill:", stage.prefill, flush=True)
             match(sock, {"ready":True})
             if a.pair:
                 import benchmark

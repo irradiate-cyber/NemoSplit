@@ -377,7 +377,13 @@ class Fabric(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.right.header()
 
+    def test_tcp_pipeline(self):
+        self._exercise_paths("pipeline")
+
     def test_real_split_drive_and_serve_tcp_vs_rdma(self):
+        self._exercise_paths("serial")
+
+    def _exercise_paths(self, prefill):
         # 17 prefill blocks cross the default 2048-token sparse index boundary.
         # Two more token steps yield the end-of-sequence reply. Actual split.py
         # dispatch, serializer, protocol and done acknowledgement run both ways.
@@ -423,9 +429,10 @@ class Fabric(unittest.TestCase):
                 if pos != self.pos:
                     raise AssertionError("Cache position mismatch")
 
-        for mode in ("tcp", "rdma"):
+        for mode in (("tcp", "rdma") if prefill == "serial" else ("tcp",)):
             decoded, control = [], []
             first, second = Stage(0), Stage(1)
+            first.prefill = prefill
 
             def decode(ids, **kw):
                 decoded.extend(ids)

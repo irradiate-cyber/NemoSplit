@@ -148,7 +148,7 @@ fi
 if [[ "${NEMO_MODE:-run}" == probe ]]; then
     exec ./venv/bin/python -u split.py "$rank" "$local_ip" "$peer_ip" --model "$model" --probe
 fi
-set -- --run --interactive --tokens 2048
+set -- --run --interactive --tokens 2048 --prefill "${NEMO_PREFILL:-serial}"
 if [[ -n "${NEMO_CONTEXT:-}" ]]; then
     set -- "$@" --context "$NEMO_CONTEXT"
 fi
