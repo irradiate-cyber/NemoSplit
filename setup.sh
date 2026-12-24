@@ -37,22 +37,36 @@ modules=(runner/{benchmark,compare,compare_long,fabric,launch,long20,split,weigh
 
 # Require a manifest entry for every file used. Ignore extra local Python files.
 sources=(runtime/{setup.zsh,requirements.txt,split.py,weights.py,wire.py} "${modules[@]}")
+# The Lab has its own copy of the runtime. Checking the main runtime alone
+# can leave a new worker talking to an older controller after an upgrade.
+lab_matches() {
+    local src file
+    [[ ! -L $lab/backend ]] || return 1
+    while IFS= read -r src; do
+        case "$src" in
+            runtime/split.py|runtime/weights.py|runtime/wire.py) file="$lab/backend/${src##*/}" ;;
+            extras/exo-lab/files/test_*|extras/exo-lab/files/offline_test.py) continue ;;
+            extras/exo-lab/files/*) file="$lab/${src#extras/exo-lab/files/}" ;;
+            *) continue ;;
+        esac
+        [[ -f $file && ! -L $file ]] && cmp -s "$src" "$file" || return 1
+    done <<< "$manifest"
+}
+
 # The lab installer removes its downloads only after its final check passes.
 lab_state() {
     if [[ ! -e $lab && ! -L $lab ]]; then
         echo absent
-    elif [[ -x $lab/Start-EXO-Nemo.command && -d $lab/deps && ! -e $lab/upstream.tar.gz &&
-            ! -e $lab/uv.tar.gz && ! -e $lab/uv ]]; then
+    elif [[ -L $lab || ! -x $lab/Start-EXO-Nemo.command || ! -d $lab/deps ||
+            -e $lab/upstream.tar.gz || -e $lab/uv.tar.gz || -e $lab/uv ]]; then
+        echo incomplete
+    elif lab_matches; then
         echo ready
     else
-        echo incomplete
+        echo stale
     fi
 }
 if [[ $option == --with-exo-lab ]]; then
-    case "$(lab_state)" in
-        ready) fail "EXO NemoLab is already in $lab. Run bash setup.sh controller without the add-on." ;;
-        incomplete) fail "EXO NemoLab in $lab is incomplete. $(aside "$lab")" ;;
-    esac
     sources+=(extras/exo-lab/setup.zsh)
 fi
 manifest=$(awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ && substr($0,65,2)=="  " { print substr($0,67) }' SHA256SUMS)
@@ -61,6 +75,17 @@ for src in "${sources[@]}"; do
     [[ $'\n'$manifest$'\n' == *$'\n'"$src"$'\n'* ]] || fail "Missing checksum for $src"
 done
 shasum -a 256 -c SHA256SUMS || fail 'Checksum mismatch. Check your checkout.'
+if [[ $role == controller ]]; then
+    state=$(lab_state)
+    if [[ $state == incomplete || $state == stale ]]; then
+        message="EXO NemoLab in $lab is $state. $(aside "$lab")"
+        message+=$'\nTo reinstall it, run bash setup.sh controller --with-exo-lab'
+        if [[ $option == --with-exo-lab ]]; then fail "$message"; fi
+        printf 'Warning. %s\n' "$message"
+    elif [[ $state == ready && $option == --with-exo-lab ]]; then
+        fail "EXO NemoLab is already in $lab. Run bash setup.sh controller without the add-on."
+    fi
+fi
 [[ -d $model ]] || fail "Download the full checkpoint first. Expected $model"
 model=$(cd -P -- "$model" && pwd -P)
 for f in config.json tokenizer.json model.safetensors.index.json; do
@@ -126,10 +151,6 @@ if [[ $option == --with-exo-lab ]]; then
 fi
 
 printf '%s (rank %s)\n' "$role" "$rank"
-if [[ $role == controller && $(lab_state) == incomplete ]]; then
-    printf 'Warning. EXO NemoLab in %s is incomplete and may not start. %s\n' "$lab" "$(aside "$lab")"
-    printf 'To reinstall it, run bash setup.sh controller --with-exo-lab\n'
-fi
 if [[ $option == --check ]]; then
     printf 'Local file checks only. No install or network changes.\n'
     if [[ ! -d $runtime || ! -d $overlay ]]; then

@@ -31,6 +31,7 @@ class Setup(unittest.TestCase):
         self.model = self.home / CHECKPOINT
         self.base = self.home / "Applications/NemoSplit"
         self.overlay = self.home / "Applications/NemoRDMA"
+        self.lab = self.home / "Applications/EXO-NemoLab"
         self.shards = [f"model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)]
         for name in ("config.json", "tokenizer.json", *self.shards):
             write(self.model / name, "fixture")
@@ -41,8 +42,11 @@ class Setup(unittest.TestCase):
         # The fixture never contains the actual downloader or any real runner.
         manifest = []
         files = [p.relative_to(ROOT).as_posix() for p in (*ROOT.glob("runner/*.py"), *ROOT.glob("runtime/*")) if p.is_file()]
-        for relative in sorted(files + ["extras/exo-lab/setup.zsh"]):
-            write(self.root / relative, "exit 99\n")
+        files.extend("extras/exo-lab/" + name for name in (
+            "setup.zsh", "files/Start-EXO-Nemo.command", "files/nemo_local.py",
+            "files/src/exo/api/nemosplit.py", "files/test_controls.py"))
+        for relative in sorted(files):
+            write(self.root / relative, "#!/bin/bash\nexit 99\n" if relative.endswith(".command") else "exit 99\n")
             digest = hashlib.sha256((self.root / relative).read_bytes()).hexdigest()
             manifest.append(f"{digest}  {relative}\n")
         write(self.root / "SHA256SUMS", "".join(manifest))
@@ -58,7 +62,9 @@ if [[ $1 == -f && $2 == "$PWD/extras/exo-lab/setup.zsh" && $# == 2 ]]; then
     mkdir -p "$lab/deps"
     echo 'lab' >> "$HOME/calls"
     if [[ -n "${FAIL_LAB:-}" ]]; then touch "$lab/upstream.tar.gz"; exit 93; fi
-    echo '#!/bin/bash' > "$lab/Start-EXO-Nemo.command"
+    mkdir "$lab/backend"
+    cp runtime/{split,weights,wire}.py "$lab/backend/"
+    cp -R extras/exo-lab/files/. "$lab/"
     chmod +x "$lab/Start-EXO-Nemo.command"
     exit 0
 fi
@@ -159,6 +165,44 @@ chmod +x "$dest/venv/bin/python" "$dest/$launcher"
         self.assertFalse(self.base.exists())
         self.assertFalse(self.overlay.exists())
         self.assertEqual((self.home / "Applications/EXO-NemoLab/old.txt").read_text(), "previous")
+
+    def test_stale_lab_backend_warns_and_preserves_files(self):
+        self.invoke("controller", "--with-exo-lab")
+        backend = self.lab / "backend/split.py"
+        write(backend, "previous protocol")
+        write(self.lab / "notes.txt", "keep my notes")
+        for args in (("--check",), ()):
+            report = self.invoke("controller", *args)
+            self.assertIn("Warning. EXO NemoLab", report)
+            self.assertIn("is stale", report)
+            self.assertIn("bash setup.sh controller --with-exo-lab", report)
+        report = self.invoke("controller", "--with-exo-lab", ok=False)
+        self.assertIn("is stale", report)
+        self.assertNotIn("without the add-on", report)
+        self.assertEqual(backend.read_text(), "previous protocol")
+        self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
+        self.move_aside(report)
+        self.invoke("controller", "--with-exo-lab")
+        (saved,) = self.home.glob("Applications/EXO-NemoLab.old-*/notes.txt")
+        self.assertEqual(saved.read_text(), "keep my notes")
+        self.assertEqual(backend.read_bytes(), (self.root / "runtime/split.py").read_bytes())
+        self.assertNotIn("Warning.", self.invoke("controller", "--check"))
+        self.assertEqual((self.home / "calls").read_text(), "controller\nlab\nlab\n")
+
+    def test_lab_revision_includes_controller_files_and_backend(self):
+        self.invoke("controller", "--with-exo-lab")
+        for name in ("backend/wire.py", "backend/weights.py", "nemo_local.py", "src/exo/api/nemosplit.py"):
+            with self.subTest(name=name):
+                path = self.lab / name
+                original = path.read_bytes()
+                write(path, "local edits")
+                self.assertIn("is stale", self.invoke("controller", "--check"))
+                self.assertEqual(path.read_text(), "local edits")
+                path.write_bytes(original)
+        write(self.lab / "test_controls.py", "test edits only")
+        self.assertNotIn("Warning.", self.invoke("controller", "--check"))
+        self.assertIn("without the add-on", self.invoke("controller", "--with-exo-lab", ok=False))
+        self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
 
     def move_aside(self, report):
         """Run the exact command that setup printed."""
