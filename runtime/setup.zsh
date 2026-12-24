@@ -140,7 +140,11 @@ local_ip=$(/usr/sbin/ipconfig getifaddr bridge0) || {
     exit 1
 }
 printf 'Local Thunderbolt address %s\n' "$local_ip"
-peer_ip="${1:-}"
+peer_ip=""
+if [[ "$#" -gt 0 && "$1" != -* ]]; then
+    peer_ip="$1"
+    shift
+fi
 if [[ -z "$peer_ip" ]]; then
     printf 'Other Mac bridge0 address > '
     IFS= read -r peer_ip
@@ -148,11 +152,8 @@ fi
 if [[ "${NEMO_MODE:-run}" == probe ]]; then
     exec ./venv/bin/python -u split.py "$rank" "$local_ip" "$peer_ip" --model "$model" --probe
 fi
-set -- --run --interactive --tokens 2048 --prefill "${NEMO_PREFILL:-serial}"
-if [[ -n "${NEMO_CONTEXT:-}" ]]; then
-    set -- "$@" --context "$NEMO_CONTEXT"
-fi
-exec ./venv/bin/python -u split.py "$rank" "$local_ip" "$peer_ip" --model "$model" "$@"
+set -- --run --interactive --tokens 2048 --prefill "${NEMO_PREFILL:-serial}" "$@"
+exec ./venv/bin/python -u split.py "$rank" "$local_ip" "$peer_ip" "$@" --model "$model"
 LAUNCH
 chmod 700 "$launcher"
 rm .setup/uv.tar.gz .setup/omlx.tar.gz .setup/uv

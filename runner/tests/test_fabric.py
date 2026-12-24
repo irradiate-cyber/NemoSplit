@@ -377,7 +377,7 @@ class Fabric(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.right.header()
 
-    def test_tcp_pipeline(self):
+    def test_overlap_tcp_vs_rdma(self):
         self._exercise_paths("pipeline")
 
     def test_real_split_drive_and_serve_tcp_vs_rdma(self):
@@ -429,7 +429,7 @@ class Fabric(unittest.TestCase):
                 if pos != self.pos:
                     raise AssertionError("Cache position mismatch")
 
-        for mode in (("tcp", "rdma") if prefill == "serial" else ("tcp",)):
+        for mode in ("tcp", "rdma"):
             decoded, control = [], []
             first, second = Stage(0), Stage(1)
             first.prefill = prefill

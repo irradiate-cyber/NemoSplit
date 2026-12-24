@@ -9,7 +9,7 @@
 The reference pair used two 36 GiB M4 Max Mac Studios, matching macOS 27.3.1 builds, MLX 0.32.5 and oMLX 0.8.8. Vision, multi-token prediction and SSD expert offloading were disabled. A fresh install on an independent pair is still untested.
 
 - **Standalone runner.** [Compare TCP and RDMA through 64K input tokens](benchmarks/README.md). In five matched short trials, median generation rose from 14.59 to 26.19 tok/s with RDMA.
-- **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with a fixed 20/20 split, TCP over Thunderbolt Bridge and a 32,768-token window. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
+- **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with configurable layer placement, TCP over Thunderbolt Bridge and either 32K or 64K total context. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
 
 [![Live Safari session showing NemoSplit Lab answering that two Macs with 20 layers each run 40 layers](benchmarks/exo/panel.jpg)](benchmarks/README.md#web-panel-and-exo-api)
 
@@ -150,13 +150,25 @@ For long prompts, start **both Macs** with the following command instead of the 
 "$PY" -Bsu launch.py chat "$RANK" "$PEER" tcp --prefill pipeline
 ```
 
-While rank 1 processes the first 128 tokens, rank 0 computes the next chunk. Rank 0 checks the previous reply before sending another chunk and waits for the final token before decoding. This can shorten the wait for a first token. A short prompt that fits in one chunk has no work to overlap. Omit the flag for serial execution. RDMA and the fixed benchmark preset use serial prefill. For the standalone TCP launchers, set `NEMO_PREFILL=pipeline` on both sides.
+While rank 1 processes the first 128 tokens, rank 0 computes the next chunk. Rank 0 checks the previous reply before sending another chunk and waits for the final token before decoding. This can shorten the wait for a first token. A short prompt that fits in one chunk has no work to overlap. Omit the flag for serial execution. The fixed benchmark preset uses serial prefill. RDMA pipelining is experimental. For the standalone TCP launchers, set `NEMO_PREFILL=pipeline` on both sides.
 
 To compare schedules with fresh caches and the same loaded model, run this from the repository root on both Macs, worker first. The test needs the standard installation and checkpoint. It checks exact input and generated token digests across schedules and stops on a recall failure.
 
 ```zsh
 "$PY" -Bsu benchmarks/prefill.py "$RANK" "$PEER"
 ```
+
+### Configure your session
+
+Use the same `--cut`, `--context`, `--prefill` and `--keep-loaded` settings at startup on both Macs. The default cut is 20. A cut of 19 puts layers 0–18 on the controller and 19–39 on the worker. The allowed cuts are 18 through 22. Uneven splits change per-Mac memory needs, especially on the worker at 18. Check admission before relying on them. Changing the split or window requires unloading both stages.
+
+```zsh
+"$PY" -Bsu launch.py chat "$RANK" "$PEER" tcp --context 65536 --cut 20 --prefill pipeline --keep-loaded
+```
+
+The controller also accepts `--temperature 0.6 --top-p 0.9` for sampling. Leave temperature at zero for greedy decoding. A blank line ends the chat. Keeping the model loaded disables the idle timer, while the pressure and swapout checks stay active.
+
+For browser conversations, reasoning effort, function calls and LAN clients, use [the opt-in Lab](extras/exo-lab/README.md). Its controls apply to one active session. Launch settings stay local, and tool execution belongs to the client. The API defaults to loopback.
 
 ### Short benchmark
 

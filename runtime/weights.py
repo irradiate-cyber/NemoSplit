@@ -1,4 +1,4 @@
-"""Plan a text-only 20/20 split of the MLX NemoChonk Nano checkpoint.
+"""Plan a text-only two-stage split of the MLX NemoChonk Nano checkpoint.
 
 Planning reads JSON and Safetensors headers only. load() returns local lazy
 MLX arrays. The caller must strictly install and evaluate them layer by layer
@@ -108,11 +108,15 @@ def _header(path: Path, size: int):
 class Plan:
     """Read-only shard layout and local tensor selector for one of two ranks."""
 
-    def __init__(self, root: Path, rank: int):
+    def __init__(self, root: Path, rank: int, cut: int = 20):
         if type(rank) is not int or rank not in (0, 1):
             raise ValueError("Rank must be 0 or 1")
         self.root = Path(root).expanduser().resolve(strict=True)
+        if type(cut) is not int or not 18 <= cut <= 22:
+            raise ValueError("Choose a boundary from 18 through 22")
         self.rank = rank
+        self.cut = cut
+        self.indices = range(cut) if rank == 0 else range(cut, 40)
         self.config = _document(self.root / "config.json")
         if self.config.get("model_type") != "mistral_large5":
             raise ValueError("Expected a mistral_large5 checkpoint")
@@ -158,7 +162,7 @@ class Plan:
                                separators=(",", ":"), allow_nan=False)
         self.digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-        stages = [(_EMBED, *_LAYERS[:20]), (*_LAYERS[20:], *_TAIL)]
+        stages = [(_EMBED, *_LAYERS[:cut]), (*_LAYERS[cut:], *_TAIL)]
         groups = {p: [] for prefixes in stages for p in prefixes}
         for key in all_headers:
             if key.startswith(_SKIP) or key.endswith((".qscale_weight", ".qscale_act")):

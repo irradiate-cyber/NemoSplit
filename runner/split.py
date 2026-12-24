@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -87,7 +88,16 @@ def install(plan, cfg, prefix, layer, wrap=False):
     return layer.part if wrap else layer
 
 
+def validate_sampling(temperature, top_p):
+    require(type(temperature) in (float, int) and 0 <= temperature <= 2
+            and type(top_p) in (float, int) and 0 < top_p <= 1, "Invalid sampling settings")
+    return float(temperature), float(top_p)
+
+
 class Stage:
+    sampling = (0.0, 1.0)
+    sampler = None
+
     def __init__(self, plan, cfg, probe):
         self.cfg = cfg.text_config
         c = self.cfg
@@ -96,7 +106,7 @@ class Stage:
         specs = c.layer_specs()
         require(len(specs) == 40 and not c.tie_word_embeddings and c.num_residual_streams == 3
                 and c.hidden_size == 3072 and c.vocab_size == 262144, "Unexpected model configuration")
-        indices = list(range(20*self.rank, 20*(self.rank+1)))
+        indices = list(plan.indices)
         if probe:
             # One recurrent block and one attention block per side, no quality claim.
             indices = sorted({next(i for i in indices if specs[i].is_linear_attention and specs[i].is_moe),
@@ -162,13 +172,26 @@ class Stage:
             mx.eval(streams, cache.state)
         return streams, shared
 
+    def configure(self, temperature, top_p):
+        settings = validate_sampling(temperature, top_p)
+        if settings == self.sampling:
+            return
+        self.sampler = None
+        if settings[0]:
+            from mlx_lm.sample_utils import make_sampler
+            self.sampler = make_sampler(temp=settings[0], top_p=settings[1])
+        self.sampling = settings
+
     def predict(self, streams):
         h = self.readout.read_normed(streams[:, -1:, :, :], self.norm)
         if self.cfg.unemb_logits_in_fp32:
             h = h.astype(mx.float32)
         logits = self.head(h)
         require(bool(mx.all(mx.isfinite(logits)).item()), "Nonfinite output")
-        return int(mx.argmax(logits[0, -1]).item())
+        if self.sampler is None:
+            return int(mx.argmax(logits[0, -1]).item())
+        scores = logits[:, -1, :].astype(mx.float32)
+        return int(self.sampler(scores - mx.logsumexp(scores, axis=-1, keepdims=True)).item())
 
 
 def pack(streams, shared):
@@ -219,7 +242,7 @@ def transfer(sock, stage, ids, offset, last, step):
     lane = fabric.current(sock)
     if lane is not None:
         require(streams.shape[1] == len(ids), "Activation count mismatch")
-        token = lane.forward(streams, shared, offset, last, step)
+        token = lane.forward(streams, shared, offset, last, step, pipeline=pipeline)
         stage.verify(offset+len(ids))
         return token
     hdr, data = pack(streams, shared)
@@ -379,10 +402,33 @@ def reserve_for(length, args, synthetic):
     return length if synthetic else length + args.tokens
 
 
+def request_settings(header, data, seq):
+    length = header.get("length")
+    expected = {"request": seq, "length": length}
+    temp, top_p = 0.0, 1.0
+    if "temperature" in header and "top_p" in header:
+        temp, top_p = validate_sampling(header["temperature"], header["top_p"])
+        expected.update(temperature=temp, top_p=top_p)
+    require(type(header.get("request")) is int and type(length) is int
+            and header == expected and not data, "Wrong request sequence")
+    return length, temp, top_p
+
+
+def wait_idle(sock, interactive=False):
+    # Only wait indefinitely between requests. Never extend wire frame deadlines.
+    while True:
+        ready = select.select([sock, sys.stdin] if interactive else [sock], [], [], 5)[0]
+        check_ram()
+        if ready:
+            require(not interactive or sock not in ready, "Worker disconnected or sent unexpected data")
+            return ready
+
+
 def session(sock, stage, tok, args):
     seq = 0
     synthetic = bool(args.capacity_test)
     tests = args.capacity_test or args.recall
+    persistent = getattr(args, "keep_loaded", False)
     if args.interactive and not args.rank:
         print("For long prompts enter :file followed by a UTF-8 file path. Include your question in the file.")
     while True:
@@ -390,8 +436,9 @@ def session(sock, stage, tok, args):
             if tests:
                 prompt = "test" if seq < len(tests) else ""
             elif args.interactive:
-                print("New question (blank exits, 3 min timeout)> ", end="", flush=True)
-                ready = select.select([sys.stdin], [], [], 180)[0]
+                label = "blank exits" if persistent else "blank exits, 3 min timeout"
+                print(f"New question ({label})> ", end="", flush=True)
+                ready = wait_idle(sock, True) if persistent else select.select([sys.stdin], [], [], 180)[0]
                 prompt = sys.stdin.readline().strip() if ready else ""
                 if not sys.stdin.isatty():
                     print()
@@ -415,13 +462,16 @@ def session(sock, stage, tok, args):
                 print(err)
                 continue
             length = tests[seq] if synthetic else len(ids)
-            send(sock, {"request":seq,"length":length})
+            temp, top_p = validate_sampling(getattr(args, "temperature", 0), getattr(args, "top_p", 1))
+            send(sock, {"request": seq, "length": length, "temperature": temp, "top_p": top_p})
         else:
+            if persistent:
+                wait_idle(sock)
             h, b = recv(sock)
             if h == {"end":seq} and not b:
                 break
-            length = h.get("length")
-            require(h == {"request":seq,"length":length} and not b, "Wrong request sequence")
+            length, temp, top_p = request_settings(h, b, seq)
+            stage.configure(temp, top_p)
         reserve = reserve_for(length, args, synthetic)
         if synthetic:
             require(seq < len(tests) and length == tests[seq], "Synthetic test mismatch")
@@ -453,6 +503,10 @@ def main(on_ready=None, link=None, argv=None):
     ap.add_argument("--out", type=Path, default=Path("results"))
     ap.add_argument("--prefill", choices=("serial", "pipeline"), default="serial",
                     help="Overlap adjacent prompt chunks across the two stages")
+    ap.add_argument("--cut", type=int, choices=range(18, 23), default=20)
+    ap.add_argument("--keep-loaded", action="store_true", help="No idle timeout between interactive requests")
+    ap.add_argument("--temperature", type=float, default=0.0, help="Controller only, zero is greedy")
+    ap.add_argument("--top-p", type=float, default=1.0, help="Controller only, nucleus sampling")
     ap.add_argument("--model", type=Path, default=DEFAULT)
     ap.add_argument("--prompt", default="What is 17 times 23? Reply with just the integer.")
     ap.add_argument("--tokens", type=int, default=48)
@@ -471,14 +525,18 @@ def main(on_ready=None, link=None, argv=None):
     require(a.transport in ("tcp","rdma"), "Invalid transport")
     if a.pair is not None:
         require(a.run and not (a.interactive or a.file or a.capacity_test or a.recall or on_ready)
-                and a.prefill == "serial" and a.tokens==128 and a.context==32768 and re.fullmatch(r"[A-Za-z0-9_-]{1,48}",a.pair),
+                and a.prefill == "serial" and a.cut == 20 and a.tokens==128 and a.context==32768 and re.fullmatch(r"[A-Za-z0-9_-]{1,48}",a.pair),
                 "Use --run --tokens 128 --context 32768 --pair ID for the benchmark")
     if a.transport == "rdma":
-        require(a.prefill == "serial", "Pipelined prefill currently requires TCP")
         require(os.getenv("MLX_METAL_FAST_SYNCH","0") == "0", "Set EXO_FAST_SYNCH=false for JACCL")
         os.environ["MLX_METAL_FAST_SYNCH"]="0"
         print("Active RDMA adapter", fabric.discover(),flush=True)
     require(not a.capacity_test or a.prefill == "serial", "Synthetic gaps require serial prefill")
+    validate_sampling(a.temperature, a.top_p)
+    if (a.temperature, a.top_p) != (0, 1):
+        require(not (a.rank or a.probe or a.capacity_test or a.recall or getattr(a, "pair", None)),
+                "Set sampling on the controller only, outside benchmarks")
+    require(not a.keep_loaded or a.run and (a.interactive or on_ready), "Use keep-loaded with chat")
     if a.probe:
         a.tokens = 3
     require(1 <= a.tokens <= MAX_OUT, "Token count outside the test range")
@@ -487,9 +545,9 @@ def main(on_ready=None, link=None, argv=None):
         require(not a.probe, "Use all layers for context tests")
         for target in (a.recall or a.capacity_test):
             reserve_for(target, a, bool(a.capacity_test))
-    plan = Plan(a.model, a.rank)
+    plan = Plan(a.model, a.rank, a.cut)
     print(f"Rank {a.rank}: {len(plan.keys)} weights, {plan.nbytes:,} B of {plan.total_bytes:,} B, layout {plan.digest[:20]}")
-    require(53.27e9 < plan.total_bytes < 53.30e9 and 26.62e9 < plan.nbytes < 26.66e9, "Unexpected oQ4e layout")
+    require(53.27e9 < plan.total_bytes < 53.30e9 and (a.cut != 20 or 26.62e9 < plan.nbytes < 26.66e9), "Unexpected oQ4e layout")
     original_outs = memory()[1]
     check_ram(report=True)
     if a.plan:
@@ -515,13 +573,17 @@ def main(on_ready=None, link=None, argv=None):
     mx.set_cache_limit(64*1024**2)
     budget = int(mx.device_info()["max_recommended_working_set_size"])
     require(plan.nbytes + 600_000_000 < budget, "Device working set is too small")
-    need = 5_000_000_000 if a.probe else plan.nbytes + 600_000_000 + ((a.context+255)//256)*256*5120
+    # At an uneven boundary conservatively allow space for all attention caches.
+    kv_bytes = 5120 if a.cut == 20 else 10240
+    need = 5_000_000_000 if a.probe else plan.nbytes + 600_000_000 + ((a.context+255)//256)*256*kv_bytes
     require(need <= budget, "Requested context exceeds the recommended GPU working set")
     check_ram(report=True)
     with (nullcontext(link) if link is not None else connect(a.rank, a.local, a.peer)) as sock:
         print("Thunderbolt bridge connected", "probe" if a.probe else "40-layer run")
         a.versions, a.digest, a.runner = v, plan.digest, fabric.source_hash()
-        match(sock, {"digest":plan.digest, "versions":v, "probe":a.probe, "steps":a.tokens, "protocol":fabric.PROTOCOL,
+        if a.keep_loaded:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        match(sock, {"cut":a.cut, "keep_loaded":a.keep_loaded, "digest":plan.digest, "versions":v, "probe":a.probe, "steps":a.tokens, "protocol":fabric.PROTOCOL,
                      "context":a.context, "prefill":a.prefill, "synthetic":a.capacity_test, "pair":a.pair, "transport":a.transport,
                      "runner":a.runner, "recall":a.recall})
         print("Transport requested", a.transport, "runner", a.runner[:16],flush=True)

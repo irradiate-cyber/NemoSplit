@@ -17,7 +17,7 @@ import tempfile
 
 import wire
 
-PROTOCOL = 5
+PROTOCOL = 6
 DEVICE = re.compile(r"rdma_en[0-9]{1,4}")
 _ACTIVE = {}
 
@@ -197,7 +197,14 @@ class Lane:
                     require(ok, "JACCL tensor contents differ")
         self.sent = self.received = 0
 
-    def forward(self, x, shared, offset, last, step):
+    def _ack(self, expected, step, last):
+        end, seq, token = self.read(3)
+        require((end, seq) == (expected, step) and
+                (0 <= token < 262144 if last else token == -1), "Invalid RDMA cache or token reply")
+        self.frames += 1
+        return token if last else None
+
+    def forward(self, x, shared, offset, last, step, *, pipeline=False):
         n = x.shape[1]
         require(self.rank == 0 and tuple(x.shape) == (1,n,3,3072) and 0 < n <= 128,
                 "Unexpected activation shape")
@@ -209,15 +216,17 @@ class Lane:
             require(0 < width <= min(8192, offset+n), "Bad index width")
             shared = shared.astype(self.mx.int32)
         with _deadline(150):
+            if pipeline:
+                require(step == 0, "Only prompt frames may overlap")
+                if offset:
+                    self._ack(offset, 0, False)
             self.ints(1, offset, step, int(last), n, dtype, width)
             self._send(x)
             if width:
                 self._send(shared)
-            end, seq, token = self.read(3)
-        require((end, seq) == (offset+n, step) and
-                (0 <= token < 262144 if last else token == -1), "Invalid RDMA cache or token reply")
-        self.frames += 1
-        return token if last else None
+            if pipeline and not last:
+                return None
+            return self._ack(offset + n, step, last)
 
     def header(self):
         with _deadline(235):

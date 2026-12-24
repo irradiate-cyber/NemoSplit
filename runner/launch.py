@@ -44,7 +44,14 @@ def main():
     p.add_argument("mode",nargs="?",choices=("tcp","rdma"))
     p.add_argument("pair",nargs="?",help="Unique pair ID for the two matched benchmark passes")
     p.add_argument("--prefill", choices=("serial", "pipeline"), default="serial")
+    p.add_argument("--cut", type=int, default=20, choices=range(18, 23))
+    p.add_argument("--context", type=int, choices=(32768,65536), default=32768)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--top-p", type=float, default=1.0)
+    p.add_argument("--keep-loaded", action="store_true")
     a = p.parse_args()
+    if a.action != "chat" and (a.cut, a.context, a.temperature, a.top_p, a.keep_loaded) != (20,32768,0,1,False):
+        p.error("Custom loading and sampling settings are for chat")
     if a.prefill != "serial" and a.action not in ("chat", "recall"):
         p.error("Use --prefill pipeline with chat or recall")
     if sys.platform!="darwin":
@@ -72,11 +79,14 @@ def main():
         print("Link check passed",a.mode,flush=True)
         return
     cmd=[python_path(),"-Bsu",str(HERE/"split.py"),str(a.rank),local,a.peer,
-         "--transport",a.mode,"--context","32768","--prefill",a.prefill]
+         "--transport",a.mode,"--context",str(a.context),"--prefill",a.prefill]
     if a.action=="bench":
         cmd+=["--run","--tokens","128","--pair",a.pair,"--out",str(HERE/"results")]
     elif a.action=="chat":
-        cmd+=["--run","--interactive","--tokens","2048"]
+        cmd+=["--run","--interactive","--tokens","2048", "--cut",str(a.cut),
+              "--temperature",str(a.temperature),"--top-p",str(a.top_p)]
+        if a.keep_loaded:
+            cmd.append("--keep-loaded")
     elif a.action=="recall":
         cmd+=["--run","--tokens","96","--recall","8192,16384"]
     else:

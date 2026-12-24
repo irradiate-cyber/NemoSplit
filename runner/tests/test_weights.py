@@ -87,6 +87,20 @@ class TestPlan(unittest.TestCase):
         with self.assertRaises(ValueError):
             Plan(self.root, -1)
 
+    def test_boundaries_partition_exactly_once(self):
+        expected = set(Plan(self.root, 0).keys) | set(Plan(self.root, 1).keys)
+        for cut in range(18, 23):
+            a, b = [Plan(self.root, rank, cut) for rank in (0, 1)]
+            self.assertEqual([*a.indices, *b.indices], list(range(40)))
+            self.assertTrue(set(a.keys).isdisjoint(b.keys))
+            self.assertEqual(set(a.keys) | set(b.keys), expected)
+            self.assertEqual(a.nbytes + b.nbytes, a.total_bytes)
+            self.assertIn(PREFIX + f"layers.{cut-1}.attn.weight", a.keys)
+            self.assertIn(PREFIX + f"layers.{cut}.attn.weight", b.keys)
+        for cut in (None, False, 17, 23, 20.0, "20"):
+            with self.assertRaises(ValueError):
+                Plan(self.root, 0, cut)
+
     def test_index_size_conventions(self):
         payload_bytes = 459
         disk_bytes = sum((self.root / name).stat().st_size for name in (S1, S2))

@@ -183,6 +183,41 @@ class ContextTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "acknowledgement"):
                     split.transfer(a, stage, [7], 128, True, 0)
 
+    def test_sampling_is_explicit_and_reset_for_new_requests(self):
+        message = {"request": 0, "length": 3}
+        self.assertEqual(split.request_settings(message, b"", 0), (3, 0.0, 1.0))
+        for kw in (dict(temperature=1), dict(top_p=0.7), dict(foo=1),
+                   dict(request=False), dict(length=3.0),
+                   dict(temperature=True, top_p=1), dict(temperature=1, top_p=True),
+                   dict(temperature=0, top_p=0), dict(temperature=2.1, top_p=0.5),
+                   dict(temperature=float("nan"), top_p=1)):
+            with self.assertRaises(ValueError):
+                split.request_settings(message | kw, b"", 0)
+        for data, seq in ((b"unwanted", 0), (b"", 1)):
+            with self.assertRaises(ValueError):
+                split.request_settings(message, data, seq)
+        fake = NS(make_sampler=lambda **kw: kw)
+        with patch.dict(sys.modules, {"mlx_lm.sample_utils": fake}):
+            stage, _ = self.exchange(temperature=0.7, top_p=0.95)
+            self.assertEqual(stage.sampler, {"temp": 0.7, "top_p": 0.95})
+            stage.configure(0.0, 1.0)
+            self.assertIsNone(stage.sampler)
+
+    def test_persistent_session_detects_disconnection(self):
+        a, b = self.pair()
+        a.close()
+        split.wait_idle(b)
+        with self.assertRaises((ConnectionError, EOFError, ValueError, OSError)):
+            split.recv(b)
+        stage, tok = self.exchange(keep_loaded=True)
+        self.assertEqual(tok.decoded, [[101, 102, 103]])
+
+    def test_keep_loaded_checks_memory_even_when_idle(self):
+        with patch.object(split.select, "select", return_value=([], [], [])), \
+             patch.object(split, "check_ram", side_effect=MemoryError):
+            with self.assertRaises(MemoryError):
+                split.wait_idle(None)
+
     def test_smaller_blocks_after_threshold(self):
         self.assertEqual(split.block_size(131072-128), 128)
         self.assertEqual(split.block_size(131072), 64)
