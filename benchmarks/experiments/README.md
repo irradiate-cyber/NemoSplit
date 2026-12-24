@@ -78,3 +78,15 @@ Install [NemoSplit](../../README.md) on both Macs and verify the same checkpoint
 # Controller
 ~/Applications/NemoSplit/venv/bin/python -Bsu benchmarks/prefill.py 0 WORKER_BRIDGE_IP
 ```
+
+After both stages exit, run the following on one Mac. The [single-Mac script](ssd_bench.py) combines the two prototype entry points. It reads the installer’s model path, loads each test in a separate process and opens no listener. Keep local logs private if they contain paths.
+
+```zsh
+set -o pipefail
+py="$HOME/Applications/NemoSplit/venv/bin/python"
+caffeinate -i "$py" -Bsu benchmarks/experiments/ssd_bench.py 2>&1 | tee garden.log
+caffeinate -i "$py" -Bsu benchmarks/experiments/ssd_bench.py --recall 2>&1 | tee recall.log
+python3 -B benchmarks/experiments/compare_ssd.py garden.log
+```
+
+The last command validates a complete garden log, including warmups and offload counters. Its default reference is the **original article’s** checked-in `session20` logs. To compare against your own measured pair, use `runner/compare.py TCP_LOG RDMA_LOG --json > pair.json` with Python and pass `--baseline pair.json`. The rounded historical CSVs cannot substitute for the full logs.
