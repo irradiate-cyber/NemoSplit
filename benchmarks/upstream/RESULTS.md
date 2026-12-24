@@ -14,6 +14,8 @@
 
 ## What actually ran
 
+The two-Mac garden run used an 8,192-token planning budget. Each timed request used 42 input tokens and generated 128 more. See the [long-context measurements](#long-context-retrieval) for full prompts from 8K through 64K.
+
 Both 36 GiB Mac Studios used the [same oQ4e checkpoint](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp), MLX 0.32.5 and a single Thunderbolt 5 cable for the paired runs. The [oMLX 0.8.9 source candidate](https://github.com/irradiate-cyber/omlx/commit/272b644ad59fa41ae8f10682e850fac11765796e) planned 20 different decoder layers on each Mac. Each Mac held its own copy of the embedding and output projection. Total parameter bytes per Mac were 27,496,588,740. The pair used no SSD expert offload.
 
 The [timing harness](https://github.com/irradiate-cyber/NemoSplit/blob/364ccc3469c11c4811d8a3a3b8c72f4a8c907f6d/benchmarks/upstream/accept_nano.py) used oMLX's cluster initialization, planner, progressive loader and model directly. Each backend ran in a fresh process with strict selection. An all-gather checked both ranks, followed by a BF16 transfer of shape `[1, 1, 3, 3072]` and a second collective to confirm its contents. The JACCL run used RDMA for data and TCP for initialization. This tested the model path without dashboard or HTTP overhead.
@@ -35,3 +37,33 @@ The [single-Mac script](https://github.com/irradiate-cyber/NemoSplit/blob/5d2c8f
 The [trial CSV](trials.csv) transcribes rounded values from the terminal reports above. The full machine logs remain on the test Macs. Extra evidence includes [JACCL initialization and warmups](rdma-loaded.jpg) and the [initial swap stop](rdma-bootstrap-b.jpg). See the [reproduction instructions](README.md).
 
 These numbers apply to the oMLX fork. The earlier [standalone NemoSplit](https://github.com/irradiate-cyber/NemoSplit/blob/0319a1e4aa15f3a7a88977055b5a715b19cdbf5c/benchmarks/README.md#tcp-and-rdma) measurement of 14.59 versus 26.19 tok/s used different transfer and model execution code. The two experiments do not establish a common RDMA speedup.
+
+## Long-context retrieval
+
+I ran a separate [retrieval benchmark](https://github.com/irradiate-cyber/NemoSplit/blob/89785a03b52757dba22e18dce978306aa70b1be2/benchmarks/upstream/accept_nano.py) through the same two-Mac oMLX candidate. Each prompt contained the exact token IDs from the original NemoSplit test, including the chat template. Both Macs processed every token. The model had to recover “violet compass” from the start of a repeated archive. All eight timed requests retrieved it. For each length the generated token IDs matched across ranks and transports.
+
+| Input tokens | TCP first token | TCP tok/s | RDMA first token | RDMA tok/s | Generated tokens each |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 23.607 s | 43.09 | 23.477 s | 43.06 | 30 |
+| 16,384 | 47.856 s | 42.99 | 47.557 s | 42.58 | 33 |
+| 32,768 | 97.199 s | 42.69 | 96.599 s | 41.80 | 33 |
+| 65,536 | 200.100 s | 41.43 | 199.049 s | 41.87 | 33 |
+
+I ran TCP first, then JACCL over RDMA. Each backend ran in fresh processes with strict selection and a checked BF16 transfer. Each request used a fresh cache, low reasoning effort and greedy sampling. Both ranks checked cache offsets and exchanged token hashes. The first-token clock started after tokenization and includes prefill. Decode counts tokens after the first, including the end token.
+
+| Setting or observation | Value |
+| --- | ---: |
+| Context used for memory planning | 67,584 tokens |
+| Chunk size | 128 tokens |
+| Generation cap | 96 tokens |
+| Excluded warmup | 512 input tokens per transport |
+| Timed trials | 1 per length per transport |
+| New system swapouts on either Mac | 0 |
+| Peak MLX per rank, both transports | 28.640 GB on rank 0 and 28.644 GB on rank 1 |
+| Total process reads over timed requests, both ranks | TCP 987,136 bytes and RDMA 868,352 bytes |
+
+These measurements show performance for short answers to a single repeated-text retrieval task. They do not establish maximum context, performance on coding workloads or a consistent transport advantage.
+
+![Terminal results for all eight requests with both peer counters](comparison.jpg)
+
+The [compact trial CSV](long-recall.csv) transcribes the rounded controller timings in the screenshot. The [TCP](tcp-64k.jpg) and [RDMA](rdma-64k.jpg) controller logs show the end of each pass. The full logs remain on the test Macs. See [how to reproduce the test and export full-precision data](README.md#measure-long-context-retrieval).

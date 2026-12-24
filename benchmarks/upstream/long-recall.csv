@@ -1,0 +1,5 @@
+input_tokens,tcp_ttft_s,tcp_decode_tps,rdma_ttft_s,rdma_decode_tps,output_tokens_each,matching_output_ids,tcp_recall,rdma_recall
+8192,23.607,43.09,23.477,43.06,30,yes,yes,yes
+16384,47.856,42.99,47.557,42.58,33,yes,yes,yes
+32768,97.199,42.69,96.599,41.80,33,yes,yes,yes
+65536,200.100,41.43,199.049,41.87,33,yes,yes,yes
