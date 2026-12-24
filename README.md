@@ -144,6 +144,8 @@ For an interactive text session, run the following on both sides, type at the co
 
 ### Overlap long prompts over TCP
 
+[On two M4 Max Macs](benchmarks/experiments/README.md), median time to the first token fell from 29.68 to 13.02 seconds for an 8,192-token prompt. The same generated token IDs appeared in both schedules. There was no benefit at 128 tokens.
+
 For long prompts, start **both Macs** with the following command instead of the chat command above. Use the same release on both. The 20/20 layer split and the memory guards stay in effect.
 
 ```zsh
