@@ -18,7 +18,7 @@ curl -fsS http://127.0.0.1:52417/v1/models
 
 ## Direct HTTPS for a trusted LAN
 
-This optional mode serves only `GET /v1/models` and `POST /v1/chat/completions`. It disables the browser panel, unload and benchmark routes for the session. Use a native API client. Browser requests with an Origin header, proxies that change the Host, URL query parameters and chunked request bodies are unsupported. A client must connect from an allowed address, trust the controller certificate and supply the bearer token. The lab reads a shared token on every request. It has no per-user accounts, quotas or internet-facing protections.
+This optional mode serves only `GET /v1/models` and `POST /v1/chat/completions`. It disables the browser panel, unload and benchmark routes for the session. Use a native API client. Browser requests with an Origin header, proxies that change the Host, URL query parameters and chunked request bodies are unsupported. A client must connect from an allowed address and trust the controller certificate. Authentication defaults to a bearer token. The lab reads a shared token on every request. It has no per-user accounts, quotas or internet-facing protections.
 
 ### 1. Set up the controller once
 
@@ -41,7 +41,7 @@ chmod 600 "$HOME/.config/nemosplit-lan/token"
 Run this on the worker and supply the controller’s **bridge0** address.
 
 ```zsh
-NEMO_CONTEXT=32768 ~/Applications/NemoSplit/Start-Worker.command
+~/Applications/NemoSplit/Start-Worker.command --context 32768
 ```
 
 On the controller, launch **one** of these and enter the worker’s **bridge0** address. Prefer binding only the controller's LAN interface. Repeat `--allow IP` for each additional trusted client.
@@ -55,6 +55,20 @@ To listen on **every IPv4 interface**, including VPN or other attached networks,
 ```zsh
 ~/Applications/EXO-NemoLab/Start-EXO-Nemo.command --bind 0.0.0.0 --allow 192.168.1.20
 ```
+
+For a trusted private network, use one RFC 1918 subnet of /24 or narrower containing the controller. Subnet mode requires binding the specific certificate IP. A wildcard bind only works with exact client addresses and a required key.
+
+```zsh
+~/Applications/EXO-NemoLab/Start-EXO-Nemo.command --bind 192.168.1.10 --allow-subnet 192.168.1.0/24
+```
+
+**Optional keyless mode** lets any allowed device submit prompts and occupy both Macs without credentials. Use only on a trusted network. Distribute the certificate alone. The controller still requires its local credentials directory and validates the primary token file to support immediate shutdown of access. Append `--no-api-key` only when you explicitly want this behavior. TLS and route restrictions stay in effect.
+
+```zsh
+~/Applications/EXO-NemoLab/Start-EXO-Nemo.command --bind 192.168.1.10 --allow-subnet 192.168.1.0/24 --no-api-key
+```
+
+To leave the model resident, add `--keep-loaded` to **both** launches. The [lab settings](README.md#keep-the-model-loaded) also apply over HTTPS. Enable function proposals with `--tools` on the controller only. Set client approval policies before allowing any tool execution. Switch network policy by stopping and restarting both stages.
 
 ### 3. Query from the authorized client
 
@@ -75,7 +89,11 @@ nemo_query "$URL/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp","messages":[{"role":"user","content":"What is 17 times 23? Reply with just the integer."}],"max_tokens":256,"temperature":0,"reasoning_effort":"low"}'
 ```
 
-Expect 391. The model buffers replies. A second generation returns 409. A missing or incorrect key returns 401, a disallowed address or host returns 403, and other authenticated routes return 404. The controller stops after 165 idle seconds. Finish a request before using Control-C and verify both consoles return to their shells. Restart both stages for another session. Run the controller launcher without options to restore the loopback-only panel.
+Expect 391. For keyless access use `curl -fsS --cacert "$CFG/server.crt" "$URL/models"` and replace `nemo_query` in the chat example with `curl -fsS --cacert "$CFG/server.crt"`. A native client that requires a key field can use a non-secret placeholder in this mode.
+
+The model buffers replies. A second generation returns 409. Missing or incorrect credentials in keyed mode return 401. A disallowed address or host returns 403, and other authenticated routes return 404. The controller stops after 165 idle seconds by default. Finish a request before using Control-C and verify both consoles return to their shells. Restart both stages for another session. Run the controller launcher without options to restore the loopback-only panel.
+
+In keyed mode, optional device credentials can be scoped to one allowed address. Keep `clients.sha256` owner-only in the controller's credential directory. Each line contains one allowed client IPv4 address, one space and the lowercase SHA-256 digest of a separate random 43-character base64url token. Hash the token without a newline. Only distribute that device's token to the client. Removing its line revokes it on the next request. The shared primary token remains valid for any allowed address, so keep it private when using individual tokens.
 
 To revoke access, stop the server and move the entire credentials directory aside privately on the controller. Run initialization again and distribute the replacement certificate and token only to authorized clients. Do this after an IP change, before certificate expiry or if a token is lost. A missing or empty token file blocks new requests even before shutdown.
 

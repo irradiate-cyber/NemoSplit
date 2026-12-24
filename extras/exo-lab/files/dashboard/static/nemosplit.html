@@ -6,39 +6,49 @@
 <meta name="referrer" content="same-origin">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
-<title>NemoSplit · Local experiment</title>
+<title>NemoChonk Nano · NemoSplit Lab</title>
 <style>
-:root{color-scheme:dark;--gold:#ffcf28;--dim:#b2b2ad;--edge:#383835}
+:root{color-scheme:dark;--gold:#ffd141;--dim:#b6b6b0;--edge:#373733;--surface:#171716}
 *{box-sizing:border-box}
-body{background:#0b0b0b;color:#f5f4ec;margin:0;font:16px/1.55 system-ui,sans-serif}
-main{max-width:860px;margin:auto;padding:5vh 5vw}
-header,footer,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+body{background:#0d0d0c;color:#f5f4ec;margin:0;font:16px/1.55 system-ui,sans-serif}
+main{max-width:1020px;margin:auto;padding:4vh 5vw}
+header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header{border-bottom:1px solid var(--edge);padding-bottom:18px}
-b,code,small,#usage{font:13px/1.55 ui-monospace,monospace;color:var(--dim)}
+b,code,small,output,dt{font:13px/1.55 ui-monospace,monospace;color:var(--dim)}
 b{color:var(--gold);letter-spacing:.1em;font-weight:bold}
 b:before{content:"";display:inline-block;width:9px;height:15px;margin-right:20px;background:var(--gold);box-shadow:11px 0 #a68412;vertical-align:middle}
-#check{margin-left:auto}
+#check,#reset{margin-left:auto}
 #state{font-size:14px;color:var(--dim)}
-h1{font-size:clamp(27px,5vw,42px);letter-spacing:-.04em;line-height:1.2;margin:32px 0 4px}
+#state[data-ready=true]{color:#a1e5a5}
+h1{font-size:clamp(28px,5vw,42px);letter-spacing:-.04em;line-height:1.2;margin:30px 0 5px}
 code{overflow-wrap:anywhere}
-form,section{margin-top:24px;border:1px solid var(--edge);border-radius:10px;background:#151514;padding:20px}
-h2,label{font-size:15px;font-weight:600;margin:0}
-textarea,input,button{color:inherit;font:inherit;background:#0a0a09;border:1px solid #484846;border-radius:6px;padding:9px 12px}
-textarea{display:block;resize:vertical;width:100%;min-height:130px;margin:10px 0 16px;line-height:1.5}
-textarea::placeholder{color:#999}
-input{width:6em}
+dl,.controls{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+dl{margin:20px 0 24px;padding:14px 0;border-block:1px solid var(--edge)}
+dd{margin:4px 0 0;font-weight:600}
+form{border:1px solid var(--edge);border-radius:12px;background:var(--surface);padding:20px}
+h2,label,h3{font-size:15px;font-weight:600;margin:0}
+textarea,input,button,select{color:inherit;font:inherit;background:#0b0b0a;border:1px solid #4d4d4b;border-radius:6px;padding:9px 12px}
+textarea{display:block;resize:vertical;width:100%;min-height:110px;margin:8px 0 12px;line-height:1.5}
+textarea::placeholder{color:#aaa}
+input,select{display:block;width:100%;margin-top:5px;font-weight:400}
 button{cursor:pointer;font-weight:600;font-size:14px}
 button:hover:not(:disabled){border-color:var(--gold)}
-button:disabled{opacity:.5;cursor:default}
-#send{margin-left:auto;color:#151514;background:var(--gold);border-color:var(--gold);padding-inline:22px}
+button:disabled,input:disabled,select:disabled{opacity:.6;cursor:default}
+#send{margin-left:auto;color:#171716;background:var(--gold);border-color:var(--gold);padding-inline:24px}
 :focus-visible{outline:2px solid var(--gold);outline-offset:3px}
 #feedback{color:var(--gold);margin-top:12px;overflow-wrap:anywhere}
 #feedback:empty{margin:0}
-#usage{margin-left:auto}
-#answer{white-space:pre-wrap;overflow-wrap:anywhere;margin:14px 0 0;line-height:1.65}
-#answer:empty:before{content:"Your answer will appear here.";color:var(--dim)}
+#usage{margin:8px 0 0;display:block;color:var(--gold)}
+#history{max-height:40vh;overflow:auto;margin:0 0 18px;scrollbar-color:#62625e #171716}
+#history:empty{display:none}
+article{padding:14px 18px;border-left:3px solid #4c4b44;background:var(--surface)}
+article+article{margin-top:8px}
+article.reply{border-color:var(--gold)}
+article.reply h3{color:var(--gold)}
+article p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0}
+.actions{margin-top:16px}
 footer{margin:16px 0}
-@media(max-width:540px){#check,#usage{margin-left:0}b{width:100%}form,section{padding:14px}label[for=limit]{flex:1}#reset{margin-left:auto}}
+@media(max-width:690px){#check,#usage{margin-left:0}b{width:100%}header{gap:8px}form{padding:14px}dl,.controls{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
@@ -47,106 +57,157 @@ footer{margin:16px 0}
 <b>EXO / NEMOSPLIT LAB</b>
 <span id="state" role="status">Checking model…</span>
 <button id="check" type="button">Reconnect</button>
-<button id="unload" type="button">Unload both</button>
+<button id="unload" type="button" disabled>Unload both</button>
 </header>
 <h1>NemoChonk Nano</h1>
 <code id="model">mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp</code>
+<dl aria-label="Active configuration">
+<div><dt>Layers by Mac</dt><dd id="split">—</dd></div>
+<div><dt>Context</dt><dd id="context">—</dd></div>
+<div><dt>Prompt prefill</dt><dd id="prefill">—</dd></div>
+<div><dt>Unload</dt><dd id="lifetime">—</dd></div>
+</dl>
+<div class="row"><h2>Conversation</h2><button id="reset" type="button">New chat</button></div>
+<output id="usage" aria-label="Last generation"></output>
+<div id="history" role="log" aria-label="Messages in this tab" tabindex="0"></div>
 <form id="chat" autocomplete="off">
-<label for="question">Prompt</label>
-<textarea id="question" rows="6" required spellcheck="false" placeholder="Ask a question or paste a document with your question."></textarea>
-<div class="row">
-<label for="limit">Max output tokens</label>
-<input id="limit" type="number" min="1" max="2048" step="1" required value="512">
-<button id="reset" type="reset">Reset</button>
+<label for="question">Message</label>
+<textarea id="question" rows="4" required spellcheck="false" placeholder="Ask a question or paste a document."></textarea>
+<div class="controls">
+<label>Reasoning<select id="effort"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+<label>Output tokens<input id="limit" type="number" min="1" max="2048" step="1" required value="512"></label>
+<label>Temperature<input id="temperature" type="number" min="0" max="2" step="0.01" required value="0"></label>
+<label>Top p<input id="topP" type="number" min="0.01" max="1" step="0.01" required value="1"></label>
+</div>
+<div class="row actions">
+<small id="hint">Temperature 0 uses greedy decoding. Reasoning uses output tokens.</small>
 <button id="send" type="submit" disabled>Send →</button>
 </div>
 <div id="feedback" role="status"></div>
 </form>
-<section aria-labelledby="response">
-<div class="row"><h2 id="response">Response</h2><span id="usage"></span></div>
-<div id="answer" aria-live="polite"></div>
-</section>
-<footer><small>Two Macs · 32K context · Text only · 165s idle timeout<br>Each prompt starts fresh. Up to 30,720 formatted input tokens. Output counts include reasoning.</small></footer>
+<footer><small id="budget"></small><br><small>This tab resends the conversation on every turn. Use New chat to clear it. Change the context and split when starting both Macs.</small></footer>
 </main>
 <script>
 "use strict";
 const field = id => document.getElementById(id);
 const model = field("model").textContent;
-const question = field("question"), limit = field("limit"), chat = field("chat");
+const question = field("question"), chat = field("chat"), messages = [];
 let ready = false, busy = false;
 function lock(value) {
   busy = value;
-  for (const id of ["check","reset","limit","unload"]) field(id).disabled = value;
+  for (const id of ["check","reset","limit","effort","temperature"]) field(id).disabled = value;
+  field("topP").disabled = busy || field("temperature").valueAsNumber === 0;
   question.readOnly = value;
-  field("send").disabled = busy || !ready;
+  field("send").disabled = field("unload").disabled = busy || !ready;
+}
+field("temperature").oninput = () => lock(busy);
+function setState(isReady, label) {
+  ready = isReady;
+  field("state").dataset.ready = String(ready);
+  field("state").textContent = label;
 }
 async function request(path, options) {
   const response = await fetch(path, {mode:"same-origin",redirect:"error",cache:"no-store",...options});
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.error) {
+    if (response.status === 503) setState(false,"Unavailable");
     const message = result?.error?.message || result?.detail || result?.error;
     throw Error(typeof message === "string" ? message : "Request failed (HTTP " + response.status + "). Check the local runner.");
   }
   if (!result) throw Error("Expected JSON from the local model API.");
   return result;
 }
+function post(path, payload) {
+  return request(path, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+}
 function explain(error) {
-  field("feedback").textContent = error instanceof TypeError ?
-    "Cannot reach the local API. Check both runners, then check the model again." : error.message;
+  if (error instanceof TypeError || error.name === "TimeoutError") {
+    setState(false,"Unavailable");
+    field("feedback").textContent = "Cannot reach the local API. Check both runners, then reconnect.";
+  } else {
+    field("feedback").textContent = error.message;
+  }
 }
 async function checkModel() {
+  setState(false,"Checking model…");
   lock(true);
-  ready = false;
-  field("state").textContent = "Checking model…";
   field("feedback").textContent = "";
   try {
-    const result = await request("/v1/models",{signal:AbortSignal.timeout(10000)});
-    ready = Array.isArray(result.data) && result.data.some(item => item?.id === model);
-    if (!ready) throw Error("This API does not list the required model. Start the NemoSplit backend and check again.");
-  } catch (error) { explain(error); }
-  field("state").textContent = ready ? "Model ready" : "Unavailable";
-  lock(false);
+    const signal = AbortSignal.timeout(10000);
+    const [result, cfg] = await Promise.all([request("/v1/models",{signal}), request("/local/settings",{signal})]);
+    const card = result.data?.find(item => item.id === model);
+    if (!card || cfg.context !== card.context_length) throw Error("Model settings do not match. Check both runners.");
+    field("split").textContent = cfg.cut + " / " + (40-cfg.cut);
+    field("context").textContent = cfg.context.toLocaleString() + " tokens";
+    field("prefill").textContent = cfg.prefill === "pipeline" ? "Pipelined" : "Serial";
+    field("lifetime").textContent = cfg.idle_seconds ? cfg.idle_seconds + "s idle" : "Manual";
+    field("limit").max = cfg.max_output;
+    field("budget").textContent = "Up to " + (cfg.context-cfg.max_output).toLocaleString() +
+      " formatted input tokens. API tool calls " + (cfg.tools_enabled ? "enabled" : "disabled") + ".";
+    setState(true,"Model ready");
+  } catch (error) {
+    setState(false,"Unavailable");
+    explain(error);
+  } finally { lock(false); }
 }
 field("check").onclick = checkModel;
 field("unload").onclick = async () => {
+  if (busy || !ready) return;
   lock(true);
   try {
-    await request("/local/unload",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({unload:true})});
-    ready=false;
-    field("state").textContent="Shutdown requested";
-    field("feedback").textContent="Relaunch both stages before reconnecting.";
-  } catch(error) { explain(error); }
+    await post("/local/unload",{unload:true});
+    setState(false,"Shutdown requested");
+    field("feedback").textContent = "Relaunch both stages before reconnecting.";
+  } catch (error) { explain(error); }
   finally { lock(false); }
 };
-chat.onreset = () => {
-  for (const id of ["feedback","answer","usage"]) field(id).textContent = "";
+field("reset").onclick = () => {
+  messages.length = 0;
+  for (const id of ["feedback","history","usage"]) field(id).textContent = "";
+  question.value = "";
   question.focus();
 };
+function append(message) {
+  messages.push(message);
+  const entry = document.createElement("article"), title = document.createElement("h3"), text = document.createElement("p");
+  const reply = message.role === "assistant";
+  if (reply) entry.className = "reply";
+  title.textContent = reply ? "NemoChonk" : "You";
+  text.textContent = message.content;
+  entry.append(title, text);
+  field("history").append(entry);
+}
 chat.onsubmit = async event => {
   event.preventDefault();
   if (busy || !ready || !chat.reportValidity()) return;
-  const content = question.value.trim();
-  if (!content) {
-    field("feedback").textContent = "Enter a prompt first.";
+  const prompt = {role:"user",content:question.value.trim()};
+  if (!prompt.content) {
+    field("feedback").textContent = "Enter a message first.";
     return;
   }
-  const payload = {model,messages:[{role:"user",content}],stream:false,temperature:0,
-    max_tokens:limit.valueAsNumber,reasoning_effort:"low"};
+  const temperature = field("temperature").valueAsNumber;
+  const payload = {model,messages:[...messages,prompt],stream:false,temperature,
+    top_p:temperature === 0 ? 1 : field("topP").valueAsNumber,
+    max_tokens:field("limit").valueAsNumber,reasoning_effort:field("effort").value};
   lock(true);
-  field("answer").textContent = field("usage").textContent = "";
   field("feedback").textContent = "Generating… The answer arrives when generation finishes.";
   try {
-    const result = await request("/v1/chat/completions",{
-      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
-    });
-    const choice = result.choices?.[0], answer = choice?.message?.content;
-    const usage = result.usage;
-    if (usage) field("usage").textContent = [ ["prompt","in"],["completion","out"],["total","total"] ]
-      .map(([key,label]) => (usage[key+"_tokens"] ?? "–")+" "+label).join(" · ");
-    const limited = choice?.finish_reason === "length";
-    if (typeof answer === "string") field("answer").textContent = answer;
-    field("feedback").textContent = limited ? "Output limit reached. Try a shorter question or raise the limit." :
-      !field("answer").textContent.trim() ? "No answer returned. Check the runner and output budget." : "";
+    const result = await post("/bench/chat/completions",payload);
+    const choice = result.choices?.[0], answer = choice?.message?.content, stats = result.generation_stats;
+    if (stats) {
+      const counters = [stats.prompt_tokens+" in",stats.generation_tokens+" out"];
+      if (stats.prompt_tps > 0) counters.push((stats.prompt_tokens/stats.prompt_tps).toFixed(2)+"s to first token on model");
+      if (stats.generation_tokens > 1) counters.push(stats.generation_tps.toFixed(2)+" tok/s decode");
+      field("usage").textContent = counters.join(" · ");
+    }
+    if (typeof answer !== "string" || !answer.trim()) throw Error("No final text returned. Try raising the output budget.");
+    append(prompt);
+    append({role:"assistant",content:answer});
+    const history = field("history");
+    history.scrollTop = Math.max(0, history.lastElementChild.offsetTop - history.offsetTop);
+    question.value = "";
+    field("feedback").textContent = choice.finish_reason === "length" ? "Output limit reached. Ask to continue or increase the limit." : "";
+    question.focus();
   } catch (error) { explain(error); }
   finally { lock(false); }
 };
