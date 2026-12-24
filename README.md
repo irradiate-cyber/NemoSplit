@@ -157,7 +157,7 @@ While rank 1 processes the first 128 tokens, rank 0 computes the next chunk. Ran
 To compare schedules with fresh caches and the same loaded model, run this from the repository root on both Macs, worker first. The test needs the standard installation and checkpoint. It checks exact input and generated token digests across schedules and stops on a recall failure.
 
 ```zsh
-"$PY" -Bsu benchmarks/prefill.py "$RANK" "$PEER"
+~/Applications/NemoSplit/venv/bin/python -Bsu benchmarks/prefill.py "$RANK" "$PEER"
 ```
 
 ### Configure your session
