@@ -38,15 +38,24 @@ def python_path():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=("check","link","probe","bench","recall","chat"))
+    p.add_argument("action",choices=("check","link","probe","bench","long","recall","chat"))
     p.add_argument("rank",type=int,nargs="?",choices=(0,1))
     p.add_argument("peer",nargs="?",help="Other Mac's current bridge0 IPv4 address")
     p.add_argument("mode",nargs="?",choices=("tcp","rdma"))
-    p.add_argument("pair",nargs="?",help="Unique pair ID for the two matched benchmark passes")
+    p.add_argument("pair",nargs="?",help="Matched pair ID for bench or alphanumeric tag for long")
     p.add_argument("--prefill", choices=("serial", "pipeline"), default="serial")
     a = p.parse_args()
     if a.prefill != "serial" and a.action not in ("chat", "recall"):
         p.error("Use --prefill pipeline with chat or recall")
+    if a.action != "check" and (a.rank is None or not a.peer or not a.mode
+                                or ((a.action in ("bench","long")) != bool(a.pair))):
+        p.error("Expected ACTION RANK PEER tcp|rdma followed by an ID for bench or a tag for long")
+    if a.action == "long":
+        import long20
+        try:
+            long20.preflight(a.rank, a.mode, a.pair)
+        except ValueError as exc:
+            p.error(str(exc))
     if sys.platform!="darwin":
         p.error("The live runner requires macOS on Apple silicon")
     os.umask(0o077)
@@ -55,12 +64,13 @@ def main():
         print("Runner",fabric.source_hash(),flush=True)
         print("MLX-compatible RDMA port",fabric.discover(),flush=True)
         return
-    if a.rank is None or not a.peer or not a.mode or ((a.action=="bench") != bool(a.pair)):
-        p.error("Expected ACTION RANK PEER tcp|rdma and a pair ID only for bench")
     local = get_local()
     wire._bridge_index(a.rank,local,a.peer)
     if a.mode=="rdma":
         print("MLX-compatible RDMA port",fabric.discover(),flush=True)
+    if a.action=="long":
+        cmd=[python_path(),"-Bsu",str(HERE/"long20.py"),str(a.rank),a.mode,a.pair,local,a.peer]
+        return os.execve(cmd[0],cmd,session_env(a.mode))
     if a.action=="link":
         os.environ["MLX_METAL_FAST_SYNCH"]="0"
         import mlx.core as mx

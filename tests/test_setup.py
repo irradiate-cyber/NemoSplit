@@ -58,7 +58,7 @@ if [[ $1 == -f && $2 == "$PWD/extras/exo-lab/setup.zsh" && $# == 2 ]]; then
     mkdir -p "$lab/deps"
     echo 'lab' >> "$HOME/calls"
     if [[ -n "${FAIL_LAB:-}" ]]; then touch "$lab/upstream.tar.gz"; exit 93; fi
-    echo '#!/bin/bash' > "$lab/Start-EXO-Nemo.command"
+    printf '%s\n' '#!/bin/bash' 'touch "$HOME/started"' > "$lab/Start-EXO-Nemo.command"
     chmod +x "$lab/Start-EXO-Nemo.command"
     exit 0
 fi
@@ -76,7 +76,7 @@ else
     echo 0 > "$dest/rank.txt"
     launcher=Ask-Controller.command
 fi
-echo '#!/bin/bash' > "$dest/$launcher"
+printf '%s\n' '#!/bin/bash' 'touch "$HOME/started"' > "$dest/$launcher"
 cat > "$dest/venv/bin/python" <<'END'
 #!/bin/bash
 [[ $# == 3 && $1 == -Bs && $2 == "$HOME/Applications/NemoRDMA/launch.py" && $3 == check ]] || exit 94
@@ -96,21 +96,48 @@ chmod +x "$dest/venv/bin/python" "$dest/$launcher"
 
     def test_fresh_and_repeat(self):
         write(self.root / "runner/local.py", "private")
-        self.assertIn("rank 1", self.invoke("worker"))
+        report = self.invoke("worker")
+        self.assertIn("rank 1", report)
+        self.assertIn("~/Applications/NemoSplit/Ask-Controller.command 169.254.8.2", report)
+        self.assertNotIn("Start-Worker.command", report)
         self.assertEqual(len(list(self.overlay.glob("*.py"))), 9)
         self.assertFalse((self.overlay / "local.py").exists())
-        self.assertIn("RDMA port tested", self.invoke("worker"))
+        again = self.invoke("worker", BRIDGE="169.254.254.255")
+        self.assertIn("RDMA port tested", again)
+        self.assertIn("Ask-Controller.command 169.254.254.255", again)
+        self.assertNotIn("169.254.8.2", again)
         self.assertIn("role differs", self.invoke("controller", ok=False))
         self.assertEqual((self.home / "calls").read_text(), "worker\n")
+        self.assertFalse((self.home / "started").exists())
 
     def test_preflight_and_fallback(self):
-        self.assertIn("169.254.8.2", self.invoke("controller", "--check"))
+        check = self.invoke("controller", "--check")
+        self.assertIn("169.254.8.2", check)
+        self.assertNotIn(".command", check)
         self.assertFalse((self.home / "Applications").exists())
         self.assertFalse((self.home / "calls").exists())
         report = self.invoke("controller", FAIL_RDMA="1")
         self.assertIn("No mapped GID", report)
         self.assertIn("link 0 PEER tcp", report)
-        self.assertIn("Check the cable", self.invoke("controller", "--check", BRIDGE=""))
+        self.assertIn("~/Applications/NemoSplit/Start-Worker.command 169.254.8.2", report)
+        self.assertNotIn("Ask-Controller.command", report)
+        self.assertNotIn("Start-EXO-Nemo.command", report)
+        changed = self.invoke("controller", "--check", BRIDGE="169.254.1.0")
+        self.assertIn("Start-Worker.command 169.254.1.0", changed)
+        self.assertNotIn("169.254.8.2", changed)
+        self.assertFalse((self.home / "started").exists())
+
+    def test_no_launch_commands_for_unusable_bridge(self):
+        self.invoke("controller")
+        for address in ("", "192.168.0.20", "169.254.0.1", "169.254.255.1",
+                        "169.254.2.256", "169.254.3.4; echo bad"):
+            with self.subTest(address=address):
+                report = self.invoke("controller", "--check", BRIDGE=address)
+                self.assertIn("Check the cable", report)
+                self.assertIn("bash setup.sh controller --check", report)
+                self.assertNotIn(".command", report)
+                self.assertNotIn("echo bad", report)
+        self.assertFalse((self.home / "started").exists())
 
     def test_invalid_arguments_and_missing_weights(self):
         self.invoke("master", ok=False)
@@ -147,10 +174,18 @@ chmod +x "$dest/venv/bin/python" "$dest/$launcher"
     def test_lab_is_controller_only_and_opt_in(self):
         self.invoke("worker", "--with-exo-lab", ok=False)
         self.assertFalse((self.home / "calls").exists())
-        self.invoke("controller", "--with-exo-lab")
+        report = self.invoke("controller", "--with-exo-lab")
+        self.assertIn("NEMO_CONTEXT=32768 NEMO_PREFILL=serial ~/Applications/NemoSplit/Start-Worker.command 169.254.8.2", report)
+        self.assertIn("~/Applications/EXO-NemoLab/Start-EXO-Nemo.command\n", report)
+        self.assertIn("http://127.0.0.1:52417/", report)
+        self.assertNotIn("Standalone TCP chat", report)
+        self.assertFalse((self.home / "started").exists())
         self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
         self.assertIn("without the add-on", self.invoke("controller", "--with-exo-lab", ok=False))
-        self.assertNotIn("incomplete", self.invoke("controller"))
+        again = self.invoke("controller", "--check")
+        self.assertNotIn("incomplete", again)
+        self.assertIn("Standalone TCP chat", again)
+        self.assertIn("Start-EXO-Nemo.command", again)
         self.assertEqual((self.home / "calls").read_text(), "controller\nlab\n")
 
     def test_existing_lab_blocks_before_install(self):

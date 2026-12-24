@@ -137,8 +137,12 @@ if [[ $option == --check ]]; then
     fi
 fi
 bridge=$(ipconfig getifaddr bridge0 2>/dev/null || true)
-if [[ $bridge != 169.254.* ]]; then
+# This value goes into a copyable command. Match the usable link-local
+# range accepted by wire.py, including its exclusions of 0 and 255 /24s.
+bridge_pattern='^169\.254\.([1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'
+if [[ ! $bridge =~ $bridge_pattern ]] || (( BASH_REMATCH[1] > 254 || BASH_REMATCH[2] > 255 )); then
     printf 'Check the cable and Thunderbolt Bridge. Each Mac needs its own 169.254.x.x address.\n'
+    printf 'To check again from this folder, run bash setup.sh %s --check\n' "$role"
     exit 0
 fi
 printf 'Give the other Mac this bridge0 address: %s\n' "$bridge"
@@ -148,6 +152,28 @@ if status=$("$python" -Bs "$overlay/launch.py" check 2>&1); then
 else
     printf 'Local RDMA check failed. %s\nTCP can still use the bridge. See README step 3.\n' "${status##*$'\n'}"
 fi
-printf 'For the TCP link test, start the worker first. Replace PEER with the other bridge address.\n'
+printf '\nOptional TCP link test. Start the worker first. Replace PEER with the other bridge address.\n'
 printf 'cd "$HOME/Applications/NemoRDMA"\n../NemoSplit/venv/bin/python -Bsu launch.py link %s PEER tcp\n' "$rank"
-printf 'Follow README steps 3–6 for the full comparison.\n'
+printf 'See the benchmark guide for the original long-test revision.\n'
+
+# Each launcher already accepts the other Mac's current bridge address.
+# Print commands only, without storing an address or opening a listener.
+printf '\nAfter both installs, keep both terminals open. Use only a trusted direct cable.\n'
+if [[ $role == worker ]]; then
+    printf 'Standalone TCP chat, step 2. Start this worker using the command from the controller.\n'
+    printf 'Within four minutes, copy this command to the CONTROLLER:\n'
+    printf '  ~/Applications/NemoSplit/Ask-Controller.command %s\n' "$bridge"
+    printf 'For EXO NemoLab, follow the lab controller instructions instead.\n'
+elif [[ $option != --with-exo-lab ]]; then
+    printf 'Standalone TCP chat, step 1. Copy this command to the WORKER:\n'
+    printf '  ~/Applications/NemoSplit/Start-Worker.command %s\n' "$bridge"
+    printf 'Then run the command printed by the worker here on the controller.\n'
+fi
+if [[ $role == controller && $(lab_state) == ready ]]; then
+    printf '\nFor EXO NemoLab instead of standalone chat, run this on the WORKER first:\n'
+    printf '  NEMO_CONTEXT=32768 NEMO_PREFILL=serial ~/Applications/NemoSplit/Start-Worker.command %s\n' "$bridge"
+    printf 'Within four minutes, run this HERE and enter the worker bridge0 address:\n'
+    printf '  ~/Applications/EXO-NemoLab/Start-EXO-Nemo.command\n'
+    printf 'After loading, open http://127.0.0.1:52417/ on this controller.\n'
+fi
+printf 'If addresses change, rerun bash setup.sh %s --check from the checkout.\n' "$role"

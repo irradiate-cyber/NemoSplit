@@ -1,0 +1,7 @@
+candidate,policy,transport,context_budget,input_tokens,cached_input,output_tokens,first_token_s,prefill_tok_s,decode_tok_s,client_wall_s,result
+9a4945b,balanced,ring_tcp,67584,32768,0,32,63.30355,517.63286,39.994,64.3948,correct
+9a4945b,balanced,ring_tcp,67584,65536,,,,,,,declined by rank memory guard
+63b80ab,balanced,ring_tcp,67584,65536,0,0,,,,,canceled by coordinator during concurrent build
+63b80ab,balanced,ring_tcp,67584,65536,,0,,,,89.258,canceled by coordinator after build completed
+63b80ab,aggressive_coordinator_balanced_workers,ring_tcp,67584,65536,0,34,131.34651,498.95501,41.18009,132.5444,correct
+63b80ab,aggressive_coordinator_balanced_workers,ring_tcp,67584,65536,0,32,131.02338,500.18556,39.5713,132.1858,correct

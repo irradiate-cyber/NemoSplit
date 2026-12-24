@@ -2,14 +2,14 @@
 
 **Run NemoChonk Nano 95B on two Apple silicon Macs over a single Thunderbolt 5 cable.** Each Mac holds about 26.64 GB of text weights. Rank 0 runs the embeddings and layers 0–19. Rank 1 runs layers 20–39 and the output head. TCP works on its own. With RDMA enabled, MLX's JACCL backend carries the tensors and token replies while TCP coordinates the run.
 
-[![A cat stretched across two Mac Studios, each holding 20 layers](assets/nemosplit.jpg)](https://www.irradiatellc.com/blog)
+[![A cat stretched across two Mac Studios, each holding 20 layers](assets/nemosplit.jpg)](https://www.irradiatellc.com/blog/i-ran-nemochonk-95b-on-two-mac-studios-over-thunderbolt-5)
 
-[Read the Irradiate blog](https://www.irradiatellc.com/blog) · [Get the matching MLX checkpoint](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) · [Apple’s distributed inference research](https://machinelearning.apple.com/research/mlx-distributed-inference)
+[Read the two-Mac write-up](https://www.irradiatellc.com/blog/i-ran-nemochonk-95b-on-two-mac-studios-over-thunderbolt-5) · [Get the matching MLX checkpoint](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp) · [Apple’s distributed inference research](https://machinelearning.apple.com/research/mlx-distributed-inference)
 
 The reference pair used two 36 GiB M4 Max Mac Studios, matching macOS 27.3.1 builds, MLX 0.32.5 and oMLX 0.8.8. Vision, multi-token prediction and SSD expert offloading were disabled. A fresh install on an independent pair is still untested.
 
 - **Standalone runner.** [Compare TCP and RDMA through 64K input tokens](benchmarks/README.md). In five matched short trials, median generation rose from 14.59 to 26.19 tok/s with RDMA.
-- **[Download the experimental oMLX fork (source ZIP)](https://github.com/irradiate-cyber/omlx/archive/272b644ad59fa41ae8f10682e850fac11765796e.zip).** This separate build splits NemoChonk inside oMLX’s cluster pipeline. [Get the tested revision with Git and see the benchmarks](#test-the-omlx-fork).
+- **[Download the experimental oMLX fork (source ZIP)](https://github.com/irradiate-cyber/omlx/archive/72fcdb6a86802adc1cce42e47039ad80d804f164.zip).** This separate build splits NemoChonk inside oMLX’s cluster pipeline. [Get the source](#test-the-omlx-fork) or [see both 64K dashboard API trials and reproduce their prompts](benchmarks/dashboard/README.md).
 - **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with a fixed 20/20 split, TCP over Thunderbolt Bridge and a 32,768-token window. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
 - **[Serve NemoSplit over HTTPS](extras/exo-lab/NETWORK.md#direct-https-for-a-trusted-lan).** Use the controller’s OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints. For sessions longer than the default idle timeout, see [keep-loaded mode](#keep-nemosplit-loaded).
 
@@ -71,7 +71,15 @@ Run **one command on each Mac** from the checkout root. Choose the last row for 
 
 Setup verifies `SHA256SUMS` and checks that the default model folder above has every weight file. It downloads uv, Python, pinned packages and oMLX for a private runtime under `~/Applications/NemoSplit` and installs the benchmark scripts under `~/Applications/NemoRDMA`. It reuses matching installations and stops on conflicting files. The optional lab creates `~/Applications/EXO-NemoLab` and stops if that path exists. Setup leaves network settings alone and starts no listeners.
 
-Check that both fresh installs printed matching layout digests and verified Metal. For the standalone comparison, continue with steps 3–6. The generated `.command` launchers use TCP only. For the web panel, follow the [lab startup guide](extras/exo-lab/README.md#start-a-session).
+### Start a TCP chat
+
+Check that both fresh installs printed matching layout digests and verified Metal. Keep both terminals open. The installer fills in the addresses for the other Mac. Use the **standalone TCP chat** lines in this order.
+
+1. Copy the controller’s printed `Start-Worker.command` line to the **worker** and run it.
+2. Within four minutes, copy the worker’s printed `Ask-Controller.command` line to the **controller** and run it. Enter prompts there. Submit a blank line to end the session.
+3. If the addresses change, run `bash setup.sh worker --check` on the worker and `bash setup.sh controller --check` on the controller to refresh the commands. If no usable bridge address appears, check the cable and step 3.
+
+For a TCP chat, you can stop here. Steps 3–6 cover manual link checks, RDMA and benchmarking. For the optional web panel, use the separate [lab startup guide](extras/exo-lab/README.md#start-a-session) in place of the chat commands.
 
 ### If setup stops
 
@@ -130,7 +138,7 @@ Keep `LOCAL` and `PEER` set to the bridge addresses. Remove the alias at the end
 
 ## 4. Run one command at a time
 
-Start each command on the **worker first**, then on the controller within four minutes. Wait for both commands to finish before moving on. If one side fails, stop the other with Control-C. Use a fresh alphanumeric tag for each comparison. Keep it identical on the two Macs and across both transports.
+Start each command on the **worker first**, then on the controller within four minutes. Wait for both commands to finish before moving on. If one side fails, stop the other with Control-C. Use a fresh tag of 1–48 ASCII letters or digits for each comparison. The long run refuses to replace an existing rank file. Keep it identical on the two Macs and across both transports.
 
 ```zsh
 TAG=pair01
@@ -179,8 +187,7 @@ For the short benchmark, two warmups precede five 42-token gardening prompts cap
 For the long benchmark, use the script below. It runs a 512-token warmup and one retrieval test each at 8K, 16K, 32K and 64K with a 67,584-token window and a 96-token reply cap. The shorter `launch.py recall` command only runs 8K and 16K. Leave Python assertions enabled.
 
 ```zsh
-PYTHONPATH=.:../NemoSplit MLX_METAL_FAST_SYNCH=0 EXO_FAST_SYNCH=false HF_HUB_OFFLINE=1 \
-  "$PY" -Bsu long20.py "$RANK" "$MODE" "$TAG" "${LOCAL:?}" "${PEER:?}"
+"$PY" -Bsu launch.py long "$RANK" "$PEER" "$MODE" "$TAG"
 ```
 
 Now set `MODE=rdma` on **both Macs**, keeping the same tag. Repeat the link, probe and both benchmark commands. On both terminals confirm `JACCL verified` and `Link check passed rdma` before proceeding. Look for nonzero JACCL model frames during inference. A failed RDMA check stops the run. The reference pair sent 544 model frames at 64K. The expected retrieval answer is “violet compass.”
@@ -209,19 +216,21 @@ This removes only the alias. The macOS RDMA switch stays on. The scripts leave m
 
 ## Test the oMLX fork
 
-The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/272b644ad59fa41ae8f10682e850fac11765796e) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). NemoSplit’s `setup.sh` still installs its own runtime. The fork is a separate source checkout. Download the ZIP above or run these commands in a fresh directory on each Mac to inspect the same code.
+The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/72fcdb6a86802adc1cce42e47039ad80d804f164) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). NemoSplit’s `setup.sh` still installs its own runtime. The fork is a separate source checkout. Download the ZIP above or run these commands in a fresh directory on each Mac to inspect the same code.
 
 ```zsh
 git clone --no-checkout https://github.com/irradiate-cyber/omlx.git omlx-nano
-git -C omlx-nano switch --detach 272b644ad59fa41ae8f10682e850fac11765796e
+git -C omlx-nano switch --detach 72fcdb6a86802adc1cce42e47039ad80d804f164
 git -C omlx-nano rev-parse HEAD
 ```
 
-Check that both Macs print the full revision above. For a hardware run, follow the [two-Mac benchmark guide](https://github.com/irradiate-cyber/NemoSplit/blob/13f6465be921a2c4e98c0c635c70f9c5e36dfdcf/benchmarks/upstream/README.md) from that NemoSplit revision. The guide creates an isolated oMLX checkout and requires the complete checkpoint on both Macs.
+Check that both Macs print the full revision above. This head adds tests to the same oMLX runtime we tested at [63b80ab](https://github.com/irradiate-cyber/omlx/tree/63b80ab8f254ef8979d5384b2a30936a5f40a208). The fork runs separately from the standalone install.
+
+**Native dashboard API.** The paired Macs loaded, unloaded and reloaded the model through the cluster API. Two uncached 65,536-token prompts returned the correct answers over TCP. First tokens took 131.35 and 131.02 seconds, followed by 41.18 and 39.57 tok/s. The coordinator needed Aggressive memory policy on this pair. Both workers stayed on Balanced. [See the settings, failed attempts, prompt generator and trial data](benchmarks/dashboard/README.md). We tested through a separate HTTPS adapter. The visual wizard, sustained concurrency and recovery after restart remain unverified.
+
+**Earlier direct benchmark.** To reproduce the original decoder timings on revision `272b644`, follow the [two-Mac benchmark guide](https://github.com/irradiate-cyber/NemoSplit/blob/13f6465be921a2c4e98c0c635c70f9c5e36dfdcf/benchmarks/upstream/README.md) from that NemoSplit revision. The guide creates an isolated oMLX checkout and requires the complete checkpoint on both Macs.
 
 We tested the oMLX planner, layer loader and text decoder directly on two 36 GiB M4 Max Mac Studios. Each Mac loaded 20 distinct decoder layers plus its own embedding and output head. [See timings, screenshots and trial data for TCP, RDMA and single-Mac SSD offload](https://github.com/irradiate-cyber/NemoSplit/blob/13f6465be921a2c4e98c0c635c70f9c5e36dfdcf/benchmarks/upstream/RESULTS.md). The paired tests used no SSD expert offload. Some cold loads hit memory guards.
-
-In a separate server check, both Macs served the authenticated oMLX dashboard, listed NemoChonk in `/v1/models` and discovered each other over Thunderbolt. The timings above come from the decoder harness. We still need to verify loading through the dashboard, generating through the native HTTP API and recovery after a restart.
 
 ## Downloads and references
 

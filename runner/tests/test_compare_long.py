@@ -12,6 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compare_long as c
 
 
+class Archive(unittest.TestCase):
+    def test_original_csv(self):
+        data = Path(__file__).resolve().parents[2] / "benchmarks/data"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            c.main([str(data)])
+        self.assertEqual(out.getvalue(), (data/"long20a.csv").read_text(encoding="utf-8-sig"))
+
+
 class Logs(unittest.TestCase):
     def setUp(self):
         self.logs = {}
@@ -54,6 +63,21 @@ class Logs(unittest.TestCase):
         rows = c.collect(".",tcp_only=True)
         self.assertEqual(len(rows),4)
         self.assertFalse(any("rdma" in k for k in rows[0]))
+
+    def test_mixed_runs(self):
+        tcp = self.logs["long20a-tcp-rank0.jsonl"]
+        tcp[0]["runner"] = c.ARCHIVED_RUNNER
+        with self.assertRaisesRegex(ValueError, "mismatched runner"):
+            c.collect(".")
+        for row in tcp:
+            row["runner"] = c.ARCHIVED_RUNNER
+        with self.assertRaisesRegex(ValueError, "mismatched runner"):
+            c.collect(".", tcp_only=True)
+        for row in self.logs["long20a-tcp-rank1.jsonl"]:
+            row["runner"] = c.ARCHIVED_RUNNER
+        self.assertEqual(len(c.collect(".", tcp_only=True)), 4)
+        with self.assertRaisesRegex(ValueError, "mismatched runner"):
+            c.collect(".")
 
     def test_errors(self):
         for rank,k,bad in [(1,"frames",0),(0,"tx",123),(1,"rx",0),(0,"swapouts",1),

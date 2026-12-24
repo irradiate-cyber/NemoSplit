@@ -1,0 +1,22 @@
+path,mode,request_id,phase,input_tokens,cached_input,output_tokens,first_token_s,prefill_tok_s,decode_tok_s,client_wall_s,result
+coordinator,serial,3,warmup,1202,0,30,2.1123,569.055,42.9642,3.0486,correct
+coordinator,serial,4,test,2048,0,0,,,,,cancelled
+coordinator,serial,5,test,2048,,,,,,,cancelled
+coordinator,serial,6,test,548,0,0,,,,,cancelled
+coordinator,serial,7,test,260,0,26,0.5522,470.8694,41.9269,1.4119,correct
+coordinator,serial,8,test,260,0,26,0.5553,468.2469,41.8431,1.1598,correct
+coordinator,serial,9,test,260,0,26,0.5538,469.5085,41.6555,1.4171,correct
+coordinator,overlap,2,warmup,1202,0,34,2.3369,514.3631,42.6387,3.3825,correct
+coordinator,overlap,3,test,260,0,26,0.6544,397.291,41.718,1.2596,correct
+coordinator,overlap,4,test,260,0,26,0.6468,401.9978,46.636,1.4498,correct
+coordinator,overlap,5,test,260,0,26,0.6515,399.1064,42.0554,1.2563,correct
+coordinator,overlap,6,test,548,0,26,1.0975,499.3033,41.5435,1.9065,correct
+coordinator,overlap,7,test,2048,0,28,3.5886,570.6937,38.0534,4.3068,correct
+coordinator,overlap,8,test,8192,0,34,13.8359,592.0827,40.5149,14.931,correct
+coordinator,overlap,9,test,2048,0,28,3.329,615.2037,41.8339,4.2416,correct
+coordinator,overlap,10,test,8192,0,34,13.6135,601.7548,40.2754,14.6632,correct
+coordinator,overlap,11,test,2048,0,28,3.4224,598.403,39.8519,4.3663,correct
+coordinator,overlap,12,test,8192,0,34,13.7953,593.8274,40.3597,14.626,correct
+lan_client,overlap,21,LAN,16388,0,32,27.77049,590.12286,37.4,28.9604,correct
+lan_client,overlap,,LAN,32456,,,,,,,declined before generation
+lan_client,overlap,23,LAN,20480,0,31,34.49306,593.74271,40.13283,35.5942,correct
