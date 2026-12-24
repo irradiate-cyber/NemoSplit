@@ -17,7 +17,7 @@ import tempfile
 
 import wire
 
-PROTOCOL = 4
+PROTOCOL = 5
 DEVICE = re.compile(r"rdma_en[0-9]{1,4}")
 _ACTIVE = {}
 

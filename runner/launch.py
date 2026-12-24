@@ -43,7 +43,10 @@ def main():
     p.add_argument("peer",nargs="?",help="Other Mac's current bridge0 IPv4 address")
     p.add_argument("mode",nargs="?",choices=("tcp","rdma"))
     p.add_argument("pair",nargs="?",help="Unique pair ID for the two matched benchmark passes")
+    p.add_argument("--prefill", choices=("serial", "pipeline"), default="serial")
     a = p.parse_args()
+    if a.prefill != "serial" and a.action not in ("chat", "recall"):
+        p.error("Use --prefill pipeline with chat or recall")
     if sys.platform!="darwin":
         p.error("The live runner requires macOS on Apple silicon")
     os.umask(0o077)
@@ -69,7 +72,7 @@ def main():
         print("Link check passed",a.mode,flush=True)
         return
     cmd=[python_path(),"-Bsu",str(HERE/"split.py"),str(a.rank),local,a.peer,
-         "--transport",a.mode,"--context","32768"]
+         "--transport",a.mode,"--context","32768","--prefill",a.prefill]
     if a.action=="bench":
         cmd+=["--run","--tokens","128","--pair",a.pair,"--out",str(HERE/"results")]
     elif a.action=="chat":

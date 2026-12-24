@@ -142,6 +142,24 @@ For an interactive text session, run the following on both sides, type at the co
 "$PY" -Bsu launch.py chat "$RANK" "$PEER" "$MODE"
 ```
 
+### Overlap long prompts over TCP
+
+For long prompts, start **both Macs** with the following command instead of the chat command above. Use the same release on both. The 20/20 layer split and the memory guards stay in effect.
+
+```zsh
+"$PY" -Bsu launch.py chat "$RANK" "$PEER" tcp --prefill pipeline
+```
+
+While rank 1 processes the first 128 tokens, rank 0 computes the next chunk. Rank 0 checks the previous reply before sending another chunk and waits for the final token before decoding. This can shorten the wait for a first token. A short prompt that fits in one chunk has no work to overlap. Omit the flag for serial execution. RDMA and the fixed benchmark preset use serial prefill. For the standalone TCP launchers, set `NEMO_PREFILL=pipeline` on both sides.
+
+To compare schedules with fresh caches and the same loaded model, run this from the repository root on both Macs, worker first. The test needs the standard installation and checkpoint. It checks exact input and generated token digests across schedules and stops on a recall failure.
+
+```zsh
+"$PY" -Bsu benchmarks/prefill.py "$RANK" "$PEER"
+```
+
+### Short benchmark
+
 For the short benchmark, two warmups precede five 42-token gardening prompts capped at 128 generated tokens. [Copy the exact prompts and check the settings](benchmarks/README.md#copy-the-test-prompts).
 
 ```zsh
