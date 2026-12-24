@@ -5,7 +5,7 @@ from http.client import HTTPConnection
 from concurrent.futures import ThreadPoolExecutor
 
 
-def check(model,port):
+def check(model,port,context=32768):
     def call(path,payload=None,status=200,origin=None):
         headers={"Content-Type":"application/json"}
         if origin:
@@ -24,7 +24,7 @@ def check(model,port):
     path="/v1/chat/completions"
     assert "NemoChonk" in call("/")
     listed=call("/v1/models")["data"]
-    assert len(listed)==1 and listed[0]["id"]==model and listed[0]["context_length"]==32768
+    assert len(listed)==1 and listed[0]["id"]==model and listed[0]["context_length"]==context
     print("GET panel 200, GET /v1/models 200",listed[0]["family"])
     def ask(q):
         return dict(model=model,messages=[dict(role="user",content=q)],max_tokens=256,
@@ -35,7 +35,7 @@ def check(model,port):
     call(path,dict(payload,tools=[]),400)
     call(path,ask([{"type":"image_url","image_url":{"url":"https://example.invalid/pixel"}}]),400)
     call(path,payload,403,"https://example.invalid")
-    call(path,ask(" cedar"*36000),400)
+    call(path,ask(" cedar"*(context+4096)),400)
     print("PASS unknown model, token cap, tools, image, foreign origin, oversized prompt")
     res=call(path,payload)
     text=res["choices"][0]["message"]["content"]

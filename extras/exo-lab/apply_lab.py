@@ -25,12 +25,6 @@ def engine():
     for name, expected in EDITS["runtime"].items():
         buf = (RUNTIME / name).read_bytes()
         require(digest(buf) == expected, "Incorrect installed NemoSplit revision for " + name)
-        if name == "split.py":
-            buf = buf.replace(b"def main():", b"def main(on_ready=None):").replace(
-                b"            session(sock, stage, tok, a)",
-                b"            (on_ready or session)(sock, stage, tok, a)",
-            )
-            require(buf.count(b"on_ready") == 2, "Invalid engine hook")
         modules["backend/" + name] = buf
     return modules
 

@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import ipaddress
 import os
 from pathlib import Path
@@ -70,6 +71,20 @@ def read_token(directory):
     return token
 
 
+def secondary(directory, ip, header):
+    """Optional per-client digests, scoped to one source IP and re-read on each call."""
+    if not re.fullmatch(rb"Bearer [A-Za-z0-9_-]{43}", header):
+        return False
+    path = directory / "clients.sha256"
+    try:
+        private(path)
+    except FileNotFoundError:
+        return False
+    digest = hashlib.sha256(header[7:]).hexdigest()
+    return any(secrets.compare_digest(line, ip + " " + digest)
+               for line in path.read_text(encoding="ascii").splitlines())
+
+
 @dataclass(frozen=True)
 class Policy:
     bind: str
@@ -77,6 +92,7 @@ class Policy:
     server_ip: str
     directory: Path
     port: int
+    key_required: bool = True
 
     @property
     def tls_kwargs(self):
@@ -89,27 +105,55 @@ class Policy:
             return JSONResponse({"detail": "Forbidden"}, status_code=403)
         auth = h.getlist("authorization")
         try:
+            # An empty or revoked primary token stops access in both modes.
             expected = b"Bearer " + read_token(self.directory)
+            header = auth[0].encode("latin-1") if len(auth) == 1 else b""
+            accepted = len(auth) <= 1 and (
+                not self.key_required or secrets.compare_digest(header, expected)
+                or secondary(self.directory, request.client.host, header))
         except (OSError, ValueError):
             return JSONResponse({"detail": "Access disabled"}, status_code=503)
-        if len(auth) != 1 or not secrets.compare_digest(auth[0].encode("latin-1"), expected):
+        if not accepted:
             return JSONResponse({"detail": "Unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": "Bearer"})
         path = request.scope["path"]
         if ((request.method, path) not in ROUTES or request.scope.get("raw_path") != path.encode()
-                or request.scope.get("query_string")):
+                or request.scope.get("query_string") or "x-http-method-override" in h):
             return JSONResponse({"detail": "Unavailable"}, status_code=404)
         return None
 
 
-def parse_args(args, directory=SETTINGS, port=52417):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--bind", required=True, action="append")
-    parser.add_argument("--allow", required=True, action="append", type=address)
-    opts = parser.parse_args(args)
-    if len(opts.bind) != 1:
+def add_options(parser):
+    group = parser.add_argument_group("Optional HTTPS API (disables panel and unload)")
+    group.add_argument("--bind", action="append", metavar="IP", help="Interface matching the certificate")
+    sources = group.add_mutually_exclusive_group()
+    sources.add_argument("--allow", action="append", type=address, metavar="IP",
+                         help="Exact client IPv4, repeat for additional clients")
+    sources.add_argument("--allow-subnet", action="append", type=ipaddress.IPv4Network, metavar="CIDR",
+                         help="One private subnet, /24 or narrower, containing the controller")
+    group.add_argument("--no-api-key", action="count", default=0,
+                       help="Allow every selected client without a key. Requires a specific bind IP.")
+
+
+def policy_from_options(parser, opts, directory=SETTINGS, port=52417):
+    if len(opts.bind or []) != 1:
         parser.error("Supply exactly one --bind")
     bind = opts.bind[0]
+    if opts.no_api_key > 1 or (opts.no_api_key and bind == "0.0.0.0"):
+        parser.error("Use --no-api-key once with an exact interface address")
+    if opts.allow_subnet:
+        if len(opts.allow_subnet) != 1 or bind == "0.0.0.0":
+            parser.error("Specify one --allow-subnet and bind to the controller's LAN IP")
+        net = opts.allow_subnet[0]
+        if net.prefixlen < 24 or not any(net.subnet_of(parent) for parent in NETWORKS):
+            parser.error("Choose an RFC 1918 network with prefix length 24 or greater")
+        clients = frozenset(str(ip) for ip in net.hosts())
+        if bind not in clients:
+            parser.error("The controller must be a host in the selected subnet")
+    elif opts.allow:
+        clients = frozenset(opts.allow)
+    else:
+        parser.error("Supply --allow IP or --allow-subnet CIDR")
     try:
         if bind != "0.0.0.0":
             address(bind)
@@ -124,12 +168,18 @@ def parse_args(args, directory=SETTINGS, port=52417):
             raise ValueError("Bind must match the certificate IPv4 address or be 0.0.0.0")
         if not cert.not_valid_before_utc <= datetime.now(timezone.utc) < cert.not_valid_after_utc:
             raise ValueError("Certificate expired or not yet valid")
-        policy = Policy(bind, frozenset(opts.allow), ip, directory, port)
+        policy = Policy(bind, clients, ip, directory, port, key_required=not opts.no_api_key)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(directory / "server.crt", directory / "server.key", password=b"")
         return policy
     except (OSError, ValueError, x509.ExtensionNotFound) as error:
         parser.error(f"Check LAN settings in {directory}. {error}")
+
+
+def parse_args(args, directory=SETTINGS, port=52417):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    add_options(parser)
+    return policy_from_options(parser, parser.parse_args(args), directory, port)
 
 
 if __name__ == "__main__":
