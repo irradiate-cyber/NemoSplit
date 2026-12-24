@@ -17,7 +17,9 @@ import re
 import sys
 
 LENGTHS = (512, 8192, 16384, 32768, 65536)
-RUNNER = "4941b83fa96a2df6f11dd0f05716462576bcd201652d43c3483569b3ee403bbd"
+RUNNER = "81db6a9bfd4bddf87cb7189a42c06f7dd2a5718feeb2108c60c40f1feb5d66bc"
+PREVIOUS_RUNNER = "bd1ac165009acdb84b3ccd4e7190d20bd039e90a51f9b9ac82d7b7881b9d7df8"
+ARCHIVED_RUNNER = "4941b83fa96a2df6f11dd0f05716462576bcd201652d43c3483569b3ee403bbd"
 WEIGHTS = (26640944568, 26640950724)
 COMMON = ("rank", "mode", "runner", "layout", "versions", "macos", "length",
           "cap", "window", "frames", "tx", "rx", "read", "pageins", "peak",
@@ -28,6 +30,11 @@ LOCAL = ("ttft", "tps", "generated", "answer", "insha", "outsha")
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def check_tag(tag):
+    require(isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9]{1,48}", tag),
+            "use a tag of 1 to 48 ASCII letters or digits")
 
 
 def unique(items):
@@ -47,7 +54,9 @@ def read(path, mode, rank):
                 r = json.loads(line, object_pairs_hook=unique)
                 require(isinstance(r, dict) and set(r) == set(COMMON + (() if rank else LOCAL)),
                         "wrong fields for rank")
-                for k, v in dict(rank=rank, mode=mode, runner=RUNNER, length=LENGTHS[i],
+                require(r["runner"] in (RUNNER, PREVIOUS_RUNNER, ARCHIVED_RUNNER), "unknown runner fingerprint")
+                require(not result or r["runner"] == result[0]["runner"], "mismatched runner")
+                for k, v in dict(rank=rank, mode=mode, length=LENGTHS[i],
                                  cap=96, window=67584, pressure=1, swapouts=0).items():
                     require(type(r[k]) is type(v) and r[k] == v, f"expected {k}={v}")
                 for k in ("frames", "tx", "rx", "read", "pageins", "peak"):
@@ -75,7 +84,7 @@ def read(path, mode, rank):
 
 
 def collect(folder, tag="long20a", tcp_only=False):
-    require(tag.isalnum(), "tag must be alphanumeric")
+    check_tag(tag)
     modes = ("tcp",) if tcp_only else ("tcp", "rdma")
     logs = {(m, i): read(Path(folder)/f"{tag}-{m}-rank{i}.jsonl", m, i)
             for m in modes for i in (0, 1)}
@@ -86,7 +95,7 @@ def collect(folder, tag="long20a", tcp_only=False):
         row = {"input_tokens": n, "generated_tokens": baseline["generated"]}
         for m in modes:
             a, b = logs[m, 0][i], logs[m, 1][i]
-            for k in ("layout", "versions", "macos"):
+            for k in ("runner", "layout", "versions", "macos"):
                 require(a[k] == b[k] == ref[k], f"{m} {n}: mismatched {k}")
             for k in ("insha", "outsha", "generated", "answer"):
                 require(a[k] == baseline[k], f"{m} {n}: mismatched {k}")

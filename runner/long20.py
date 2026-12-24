@@ -1,37 +1,94 @@
 """One 512-token warmup, then full retrieval on four prompt lengths."""
-import sys, os, hashlib, json, platform
+import argparse
+import json
+import os
 from pathlib import Path
-import split, fabric, benchmark
-rank, mode, tag = sys.argv[1:4]
-assert rank in ("0", "1") and mode in ("tcp", "rdma") and tag.isalnum()
-root = Path("results")
-root.mkdir(exist_ok=True)
-dest = root / f"{tag}-{mode}-rank{rank}.jsonl"
-assert not dest.exists()
-runner = fabric.source_hash()
-assert runner == "4941b83fa96a2df6f11dd0f05716462576bcd201652d43c3483569b3ee403bbd"
-controller, worker = split.drive, split.serve
-def record(sock, stage, tok, ids, args, length, synthetic):
-    assert not synthetic
+import platform
+import sys
+
+import benchmark
+import compare_long
+import fabric
+
+RESULTS = Path(__file__).resolve().parent / "results"
+
+
+def preflight(rank, mode, tag):
+    fabric.require(not sys.flags.optimize,
+                   "Run the long benchmark without -O, -OO or PYTHONOPTIMIZE")
+    fabric.require(rank in (0, 1) and mode in ("tcp", "rdma"), "Invalid rank or transport")
+    compare_long.check_tag(tag)
+    fabric.require(fabric.source_hash() == compare_long.RUNNER,
+                   "Runner fingerprint differs from the current long benchmark pin")
+    fabric.require(not RESULTS.is_symlink() and (not RESULTS.exists() or RESULTS.is_dir()),
+                   "Expected a local results directory")
+    dest = RESULTS / f"{tag}-{mode}-rank{rank}.jsonl"
+    fabric.require(not dest.exists() and not dest.is_symlink(),
+                   f"{dest} already exists. Choose a new tag on both Macs")
+    return dest
+
+
+def run(sock, stage, tok, args, tag, dest):
+    import split
     lane = fabric.current(sock)
-    assert bool(lane) == (mode == "rdma")
-    c0 = (lane.frames,lane.sent,lane.received) if lane else (0,0,0)
-    start = split.io_totals()
-    if rank == "0":
-        output,answer,first,elapsed = controller(sock,stage,tok,ids,args,length,False)
-    else:
-        worker(sock,stage,args,length,False)
-    end = split.io_totals()
-    split.check_ram()
-    counters = (lane.frames,lane.sent,lane.received) if lane else (0,0,0)
-    frames,tx,rx = [i-j for i,j in zip(counters,c0)]
-    row = dict(rank=int(rank),mode=mode,runner=runner,layout=args.digest,versions=args.versions,macos=platform.mac_ver()[0],length=length,cap=args.tokens,window=args.context,frames=frames,tx=tx,rx=rx,read=end[1]-start[1],pageins=end[0]-start[0],peak=split.mx.get_peak_memory(),swapouts=split.memory()[1]-split.original_outs,pressure=split.memory()[3])
-    if rank == "0":
-        row.update(ttft=first,tps=(len(output)-1)/elapsed,generated=len(output),answer=answer,insha=benchmark.digest(ids),outsha=benchmark.digest(output))
-    with dest.open("a") as f:
-        print(json.dumps(row,allow_nan=False),file=f)
-    print("RECORDED",length,"frames",frames,"read",row["read"],"swapouts",row["swapouts"],flush=True)
-def remote(sock, stage, args, length, synthetic):
-    return record(sock,stage,None,None,args,length,synthetic)
-split.drive,split.serve = record,remote
-split.main(argv=[rank,*sys.argv[4:],"--run","--context","67584","--tokens","96","--transport",mode,"--recall","512,8192,16384,32768,65536"])
+    fabric.require(args.runner == compare_long.RUNNER, "Runner changed during startup")
+    fabric.require((lane is not None) == (args.transport == "rdma"), "Transport mismatch")
+    version = platform.mac_ver()[0]
+    split.match(sock, {"long20": tag, "macOS": version})
+    RESULTS.mkdir(mode=0o700, exist_ok=True)
+    with dest.open("x", encoding="utf-8") as log:
+        for seq, length in enumerate(compare_long.LENGTHS):
+            if not args.rank:
+                ids = split.recall_ids(tok, length)
+                fabric.require(len(ids) == length, "Unexpected retrieval prompt length")
+            stage.reset(split.reserve_for(length, args, False))
+            split.mx.reset_peak_memory()
+            before = benchmark.sample(split, lane)
+            split.match(sock, {"start": seq})
+            start = split.io_totals()
+            if not args.rank:
+                output, answer, first, elapsed = split.drive(sock, stage, tok, ids, args, length, False)
+            else:
+                split.serve(sock, stage, args, length, False)
+            end = split.io_totals()
+            after = benchmark.sample(split, lane)
+            row = dict(rank=args.rank, mode=args.transport, runner=args.runner, layout=args.digest,
+                       versions=args.versions, macos=version, length=length, cap=args.tokens,
+                       window=args.context, frames=after["frames"]-before["frames"],
+                       tx=after["sent"]-before["sent"], rx=after["received"]-before["received"],
+                       read=end[1]-start[1], pageins=end[0]-start[0], peak=after["peak"],
+                       swapouts=after["swapouts"]-before["swapouts"], pressure=after["pressure"])
+            if not args.rank:
+                row.update(ttft=first, tps=(len(output)-1)/elapsed, generated=len(output),
+                           answer=answer, insha=benchmark.digest(ids), outsha=benchmark.digest(output))
+            print(json.dumps(row, allow_nan=False), file=log, flush=True)
+            print("RECORDED", length, "frames", row["frames"], "read", row["read"],
+                  "swapouts", row["swapouts"], flush=True)
+    split.match(sock, {"completed": tag})
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("rank", type=int, choices=(0, 1))
+    p.add_argument("mode", choices=("tcp", "rdma"))
+    p.add_argument("tag")
+    p.add_argument("local")
+    p.add_argument("peer")
+    a = p.parse_args(argv)
+    try:
+        dest = preflight(a.rank, a.mode, a.tag)
+    except ValueError as exc:
+        p.error(str(exc))
+
+    import split
+    def ready(sock, stage, tok, args):
+        run(sock, stage, tok, args, a.tag, dest)
+
+    split.main(on_ready=ready, argv=[str(a.rank), a.local, a.peer, "--run", "--context", "67584",
+               "--tokens", "96", "--transport", a.mode, "--prefill", "serial",
+               "--recall", ",".join(map(str, compare_long.LENGTHS))])
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()

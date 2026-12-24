@@ -65,6 +65,14 @@ The runner did two warmups and five timed passes per transport. Every formatted 
 
 One 512-token warmup preceded one measured request per length and transport, TCP first. The configured window was 67,584 tokens. The model retrieved “violet compass” in all eight requests and generated 30–33 tokens each. The largest input tested was 65,536 tokens.
 
+To repeat this historical comparison, select the matching runner **on both Macs before installation**. Run this from the root of each fresh clone.
+
+```sh
+git switch --detach 42242bfc8e8ec6663f53055a7752d6599cc48d0e
+```
+
+Continue at the preflight in [step 2 of the matching guide](https://github.com/irradiate-cyber/NemoSplit/tree/42242bfc8e8ec6663f53055a7752d6599cc48d0e#2-install-on-a-fresh-pair). Keep that checkout for the entire comparison. Both `long20.py` and `compare_long.py` verify the original runner fingerprint. The newer pipelined runner has a different fingerprint. For ordinary chat, use the current [guided setup](../README.md).
+
 ![20 layers per Mac and side-by-side generation and first-token results for four prompt lengths](standalone/NemoChonk-long-20-20.jpg)
 
 | Formatted input | TCP tok/s | RDMA tok/s | Generation gain | Full answer arrived earlier by |
@@ -108,7 +116,7 @@ What is the capital of Japan? Give only the city name.
 The special object in the archive is a violet compass. Read the intervening records. RECORDS_BEGIN RECORDS_END What is the special object in the archive? Reply with only its color and noun.
 ```
 
-The runner tokenizes 400 numbered cedar-tree records, repeats their IDs and trims the final block to fill the exact budget before ` RECORDS_END`. The last record can be partial. Use [the two-Mac commands in step 4](../README.md#4-run-one-command-at-a-time) for the measured inputs. The text above alone tests only recall of a nearby phrase. The recorded input digests are in the [controller log](data/long20a-tcp-rank0.jsonl).
+The runner tokenizes 400 numbered cedar-tree records, repeats their IDs and trims the final block to fill the exact budget before ` RECORDS_END`. The last record can be partial. Use the [pinned long-prompt procedure](#long-prompts) for the measured inputs. The text above alone tests only recall of a nearby phrase. The recorded input digests are in the [controller log](data/long20a-tcp-rank0.jsonl).
 
 **Safari panel.** Paste this into a fresh [EXO NemoLab](../extras/exo-lab/README.md) session with the panel limit set to 512.
 
