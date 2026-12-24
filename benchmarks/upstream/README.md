@@ -67,3 +67,32 @@ From this benchmark directory, compare the two rank 0 logs and, optionally, the 
 python3 -B compare_nano.py /path/to/ring-0.log /path/to/jaccl-0.log --ssd-log /path/to/ssd.log
 python3 -B -m unittest -v test_compare_nano
 ```
+
+## Measure long-context retrieval
+
+Use the same setup above. Copy `accept_nano.py` from this revision to the root of each isolated oMLX checkout. Copy `compare_recall.py` to the controller. Stop other model services and check memory on both Macs. Run each command on both ranks, starting the matching commands close together. Let both ranks finish the first pass before setting up the temporary RDMA addresses for the second pass.
+
+```zsh
+PYTHONPATH="$PWD:$QA/deps" caffeinate -i "$PY" -Bsu accept_nano.py --rank "$RANK" --model "$MODEL" \
+  --hosts "$FIRST" "$SECOND" --port 52419 --wire --long --backend ring \
+  2>&1 | tee "long-ring-$RANK.log"
+```
+
+Verify both physical ports have an IPv4-mapped GID as described above. A TCP connection during JACCL initialization exchanges connection information. The tensor transfers use RDMA.
+
+```zsh
+PYTHONPATH="$PWD:$QA/deps" caffeinate -i "$PY" -Bsu accept_nano.py --rank "$RANK" --model "$MODEL" \
+  --hosts "$FIRST" "$SECOND" --port 52419 --wire --long --backend jaccl \
+  --devices "$DEVICE0" "$DEVICE1" 2>&1 | tee "long-jaccl-$RANK.log"
+```
+
+Remove any temporary addresses you added, even if the run failed. Inspect both logs for the final `DONE` line. Run these checks on rank 0.
+
+```zsh
+"$PY" -B compare_recall.py long-ring-0.log long-jaccl-0.log
+"$PY" -B compare_recall.py long-ring-0.log long-jaccl-0.log --csv > recall.csv
+```
+
+This uses a 67,584-token planning budget, one excluded 512-token warmup, then 8,192, 16,384, 32,768 and 65,536 actual input tokens. It builds each prompt with the same token IDs as the original [NemoSplit retrieval test](../data/long20a-tcp-rank0.jsonl). The model processes every token in 128-token chunks with a fresh cache per length. Greedy decoding stops at EOS or 96 generated tokens, including reasoning. The watchdog exits on pressure, new system swapouts or 30 minutes per pass.
+
+The rank 0 clock starts after tokenization. TTFT includes prompt processing and the first prediction. The decode rate measures subsequent tokens including EOS. The output hash covers all generated token IDs. Check the recall and output columns before comparing speeds. This is one observation per length and transport on a repeated-text retrieval task. It does not establish maximum context or representative performance for unrelated workloads.
