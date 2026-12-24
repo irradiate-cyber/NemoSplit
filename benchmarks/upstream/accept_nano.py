@@ -1,6 +1,7 @@
 """Local validation only. Run from a separate checkout, never an installed app."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 from importlib.metadata import version
 from ipaddress import IPv4Address
@@ -120,7 +121,7 @@ def run(args):
             raise MemoryError("Rank memory ceiling unavailable")
         finished = threading.Event()
         threading.Thread(target=watch, args=(before, finished), daemon=True).start()
-        with tempfile.TemporaryDirectory() as name:
+        with tempfile.TemporaryDirectory() as name, ExitStack() as resources:
             hostfile = Path(name) / "ring.json"
             hostfile.write_text(json.dumps([[f"{ip}:{args.port}"] for ip in args.hosts]))
             os.environ.update(MLX_RANK=str(args.rank), MLX_HOSTFILE=str(hostfile))
@@ -128,6 +129,11 @@ def run(args):
             if group.rank() != args.rank or group.size() != 2:
                 raise RuntimeError("Unexpected MLX ring")
             report(ring=True, rank=args.rank)
+            if args.wire:
+                wired = min(budget, capacity, stage.planned_weight_bytes + 600_000_000)
+                previous = mx.set_wired_limit(wired)
+                resources.callback(mx.set_wired_limit, previous)
+                report(wire_bytes=wired, previous_wire_bytes=previous)
             with watch_rank_load(budget, rank=args.rank):
                 model, tokenizer = progressive_sharded_load(str(root), pipeline_group=group)
             _validate_loaded_stage(model, stage)
@@ -168,4 +174,5 @@ if __name__ == "__main__":
     cli.add_argument("--hosts", nargs=2, type=IPv4Address, metavar=("IP0", "IP1"))
     cli.add_argument("--model", type=Path, default=MODEL)
     cli.add_argument("--port", type=int, default=52419)
+    cli.add_argument("--wire", action="store_true")
     run(cli.parse_args())
