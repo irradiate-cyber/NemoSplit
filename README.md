@@ -8,8 +8,20 @@
 
 The reference pair used two 36 GiB M4 Max Mac Studios, matching macOS 27.3.1 builds, MLX 0.32.5 and oMLX 0.8.8. Vision, multi-token prediction and SSD expert offloading were disabled. A fresh install on an independent pair is still untested.
 
+## Choose how to run
+
+Start with the [standalone setup](#2-install-on-a-fresh-pair) for the original runner. If you want the changes proposed upstream, use **one** of these commands from the NemoSplit checkout on each Mac. Each installs a separate source build under `~/Applications/NemoSplit-Forks/`. Both are experimental. Neither starts a server or changes your existing apps.
+
+| Optional build | Install on both Macs | Included changes |
+| --- | --- | --- |
+| [oMLX PR #6981](https://github.com/jundot/omlx/pull/6981) | `bash setup.sh omlx` | [Cluster loader, prompt overlap and cache accounting](integrations/omlx.patch) |
+| [EXO PR #2656](https://github.com/exo-explore/exo/pull/2656) | `bash setup.sh exo` | [Native decoder, 20/20 placement and bounded prompt processing](integrations/exo.patch) |
+
+See [requirements, source-only setup and validation](integrations/README.md) first. Add `--check` to inspect prerequisites without installing. Keep only one model workload running at a time on a 36 GiB pair.
+
 - **Standalone runner.** [Compare TCP and RDMA through 64K input tokens](benchmarks/README.md). In five matched short trials, median generation rose from 14.59 to 26.19 tok/s with RDMA.
 - **[Download the experimental oMLX fork (source ZIP)](https://github.com/irradiate-cyber/omlx/archive/72fcdb6a86802adc1cce42e47039ad80d804f164.zip).** This separate build splits NemoChonk inside oMLX’s cluster pipeline. [Get the source](#test-the-omlx-fork) or [see both 64K dashboard API trials and reproduce their prompts](benchmarks/dashboard/README.md).
+- **[Test the native EXO candidate](benchmarks/exo-native/README.md).** The [proposed EXO model family](https://github.com/exo-explore/exo/pull/2656) loads only the layers assigned to each Mac. The separate two-Mac test sends activations across Thunderbolt Bridge and checks text retrieval through 65,536 input tokens. Dashboard and server validation are separate steps.
 - **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with configurable layer placement, TCP over Thunderbolt Bridge and either 32K or 64K total context. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
 - **[Serve NemoSplit over HTTPS](extras/exo-lab/NETWORK.md#direct-https-for-a-trusted-lan).** Use the controller’s OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints. For sessions longer than the default idle timeout, see [keep-loaded mode](#keep-nemosplit-loaded).
 
@@ -240,9 +252,9 @@ Check that both Macs print the full revision above. This head adds tests to the 
 
 **Native dashboard API.** The paired Macs loaded, unloaded and reloaded the model through the cluster API. Two uncached 65,536-token prompts returned the correct answers over TCP. First tokens took 131.35 and 131.02 seconds, followed by 41.18 and 39.57 tok/s. The coordinator needed Aggressive memory policy on this pair. Both workers stayed on Balanced. [See the settings, failed attempts, prompt generator and trial data](benchmarks/dashboard/README.md). We tested through a separate HTTPS adapter. The visual wizard, sustained concurrency and recovery after restart remain unverified.
 
-**Earlier direct benchmark.** To reproduce the original decoder timings on revision `272b644`, follow the [two-Mac benchmark guide](https://github.com/irradiate-cyber/NemoSplit/blob/13f6465be921a2c4e98c0c635c70f9c5e36dfdcf/benchmarks/upstream/README.md) from that NemoSplit revision. The guide creates an isolated oMLX checkout and requires the complete checkpoint on both Macs.
+**Earlier direct benchmark.** To reproduce the original decoder timings on oMLX revision `272b644`, follow the [two-Mac benchmark guide](benchmarks/upstream/README.md). The guide creates an isolated oMLX checkout and requires the complete checkpoint on both Macs.
 
-We tested the oMLX planner, layer loader and text decoder directly on two 36 GiB M4 Max Mac Studios. Each Mac loaded 20 distinct decoder layers plus its own embedding and output head. [See timings, screenshots and trial data for TCP, RDMA and single-Mac SSD offload](https://github.com/irradiate-cyber/NemoSplit/blob/13f6465be921a2c4e98c0c635c70f9c5e36dfdcf/benchmarks/upstream/RESULTS.md). The paired tests used no SSD expert offload. Some cold loads hit memory guards.
+We tested the oMLX planner, layer loader and text decoder directly on two 36 GiB M4 Max Mac Studios. Each Mac loaded 20 distinct decoder layers plus its own embedding and output head. [See timings, screenshots and trial data for TCP, RDMA and single-Mac SSD offload](benchmarks/upstream/RESULTS.md). The paired tests used no SSD expert offload. Some cold loads hit memory guards.
 
 ## Downloads and references
 
@@ -257,6 +269,7 @@ From the checkout root, with Python 3.12 and NumPy installed, run
 
 ```zsh
 python3 -B tests/test_setup.py -v
+python3 -B tests/test_integrations.py -v
 python3 -B -m unittest discover -s runner/tests -v
 ```
 

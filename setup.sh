@@ -11,9 +11,20 @@ aside() {
 }
 usage() {
     printf '%s\n' 'Usage: bash setup.sh worker|controller [--check]' \
-        '       bash setup.sh controller --with-exo-lab'
+        '       bash setup.sh controller --with-exo-lab' \
+        '       bash setup.sh omlx|exo [--check|--source-only]'
 }
 case "${1:-}" in
+    omlx|exo)
+        [[ $# == 1 || ( $# == 2 && ( $2 == --check || $2 == --source-only ) ) ]] || { usage >&2; exit 2; }
+        unset CDPATH PYTHONHOME PYTHONPATH VIRTUAL_ENV
+        cd -P -- "$(dirname -- "$0")"
+        for file in setup.sh integrations/install.sh "integrations/$1.pin" "integrations/$1.patch"; do
+            [[ -f $file && ! -L $file ]] && awk -v f="$file" 'length($1)==64 && $2==f {seen=1} END{exit !seen}' SHA256SUMS || fail "Missing checked file $file"
+        done
+        shasum -a 256 -c SHA256SUMS >/dev/null || fail 'Checksum mismatch. Check your checkout.'
+        exec /bin/bash integrations/install.sh "$@"
+        ;;
     worker) rank=1; launcher=Start-Worker.command ;;
     controller) rank=0; launcher=Ask-Controller.command ;;
     -h|--help) usage; exit 0 ;;

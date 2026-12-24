@@ -1,0 +1,855 @@
+diff --git a/omlx/cluster/inference_worker.py b/omlx/cluster/inference_worker.py
+index 78cf7cc3318488689f3e22d51de5368bc9b354b4..18653dc4e4a6fde20d671b96b73ef18755808d11 100644
+--- a/omlx/cluster/inference_worker.py
++++ b/omlx/cluster/inference_worker.py
+@@ -1743,10 +1743,9 @@ def run_worker(args: argparse.Namespace) -> int:
+                             layer_count=(assignment.end_layer - assignment.start_layer),
+                             tensor_parallel_size=assignment.tensor_parallel_size,
+                             memory_guard_tier=guard_tier,
+-                            # The attention peak is set by the prefill chunk, so the
+-                            # guard has to size it from the step this server will
+-                            # really use, not from mlx-lm's 2048 default.
+-                            prefill_step_size=args.prefill_step_size,
++                            prefill_step_size=optimizations.get(
++                                "pipeline_prefill_overlap", {}
++                            ).get("guard_step_size", args.prefill_step_size),
+                         ),
+                         control_plane=control_plane,
+                         on_generation_failed=partial(
+diff --git a/omlx/cluster/planner.py b/omlx/cluster/planner.py
+index 598c76b19d6239333190f99a14a6c155984b271d..70910f5910615613a5ae425b4c0490c8a72f1e66 100644
+--- a/omlx/cluster/planner.py
++++ b/omlx/cluster/planner.py
+@@ -669,6 +669,8 @@ def _activation_bytes_per_token(model_path: Path) -> int:
+     )
+     # Pipeline activations in the pinned MLX-LM path are floating point even
+     # when weights are quantized. Two bytes is the conservative common case.
++    if config.get("model_type") == "mistral_large5":
++        return hidden_size * 2 * _config_int(config, "num_residual_streams", 1)
+     return hidden_size * 2
+ 
+ 
+@@ -1379,6 +1381,11 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
+         return 0
+     if kv_heads <= 0 or head_dim <= 0:
+         return 0
++    if config.get("model_type") == "mistral_large5":
++        value_dim = _config_int(config, "v_head_dim", head_dim)
++        index_dim = _config_int(config, "index_head_dim", 0)
++        width = kv_heads * (head_dim + value_dim) + index_dim
++        return _hybrid_kv_average(width * dtype_size, config)
+     return _hybrid_kv_average(kv_heads * head_dim * 2 * dtype_size, config)
+ 
+ 
+diff --git a/omlx/cluster/prefill_guard.py b/omlx/cluster/prefill_guard.py
+index 1f285f0ce4f7695447be1ff623e966b6e9cd8a66..6a6d4407bb2d337e72dbbd090b0b8a82eb88286f 100644
+--- a/omlx/cluster/prefill_guard.py
++++ b/omlx/cluster/prefill_guard.py
+@@ -93,6 +93,15 @@ def rank_monitor(
+         if kv_override:
+             kv_override = float(kv_override) / tp
+ 
++    fixed_state = 0
++    stage_cache = getattr(type(model), "_omlx_stage_cache_bytes", None)
++    if tp == 1 and callable(stage_cache) and len(model.layers) == stage_layers:
++        # A nested cache may store a different width in each component.
++        per_token, fixed = stage_cache(model, dtype_size)
++        if per_token > 0 and fixed >= 0:
++            kv_override = per_token
++            fixed_state = fixed
++
+     monitor.set_model_info(
+         num_layers=num_layers or stage_layers,
+         num_kv_heads=kv_heads,
+@@ -103,6 +112,8 @@ def rank_monitor(
+         kv_bytes_per_token=kv_override,
+         rotating_layer_specs=rotating,
+     )
++    if fixed_state:
++        monitor.set_fixed_state_bytes(fixed_state)
+     return monitor
+ 
+ 
+diff --git a/omlx/cluster/runtime_optimizations.py b/omlx/cluster/runtime_optimizations.py
+index 78ee30aa980b9081096879f7e69daa1b5f1f4d0e..322796b18db27bc0d7bd863b5aaa5e0aff46e0bf 100644
+--- a/omlx/cluster/runtime_optimizations.py
++++ b/omlx/cluster/runtime_optimizations.py
+@@ -14,6 +14,8 @@ from typing import Any
+ 
+ from .performance import ExecutionSettings
+ 
++_NANO_PROMPT_CHUNK = 128
++
+ 
+ def _capability(
+     *,
+@@ -108,12 +110,19 @@ def _agree_across_ranks(group: Any, local: dict[str, bool]) -> dict[str, bool]:
+     import mlx.core as mx
+ 
+     names = sorted(local)
+-    votes = mx.array([1 if local[name] else 0 for name in names], dtype=mx.int32)
++    # The Nano schedule uses the existing prompt vote slot with opposite sign.
++    # Mixed builds must agree to stay on the stock prompt loop on both ranks.
++    required = [-1 if name == "nano_prompt" else 1 for name in names]
++    votes = mx.array(
++        [vote if local[name] else 0 for name, vote in zip(names, required)],
++        dtype=mx.int32,
++    )
+     totals = mx.distributed.all_sum(votes, group=group)
+     mx.eval(totals)
+     world_size = int(group.size())
+     return {
+-        name: int(total) == world_size for name, total in zip(names, totals.tolist())
++        name: int(total) == vote * world_size
++        for name, total, vote in zip(names, totals.tolist(), required)
+     }
+ 
+ 
+@@ -312,11 +321,20 @@ def install_runtime_optimizations(
+         output_vocab_size,
+         rank_zero_logits_reason,
+     ) = _supports_rank_zero_logits(model)
++    nano_prompt = (
++        getattr(model, "model_type", None) == "mistral_large5"
++        and world_size == 2
++        and rank_zero_logits_supported
++        and not execution.mtp
++        and execution.async_overlap
++        and execution.prefill_step_size > _NANO_PROMPT_CHUNK
++    )
++    prompt_vote = "nano_prompt" if nano_prompt else "prompt"
+     if execution.sampling_rank_only and pipeline_parallel and world_size > 1:
+         agreed = _agree_across_ranks(
+             group,
+             {
+-                "prompt": prompt_supported,
++                prompt_vote: prompt_supported,
+                 "rank_zero_logits": rank_zero_logits_supported,
+                 "sampling": sampling_supported,
+             },
+@@ -331,9 +349,13 @@ def install_runtime_optimizations(
+             rank_zero_logits_reason = (
+                 "another rank's model adapter has no rank-zero logits contract"
+             )
+-        if prompt_supported and not agreed["prompt"]:
++        if prompt_supported and not agreed[prompt_vote]:
+             prompt_supported = False
+             prompt_reason = "another rank cannot use the validated pipeline prompt loop"
++        elif nano_prompt and prompt_supported:
++            prompt_reason = (
++                f"Nano single-request prefill uses {_NANO_PROMPT_CHUNK}-token pipeline chunks"
++            )
+     sampling_active = execution.sampling_rank_only and sampling_supported
+     rank_zero_logits_active = sampling_active and rank_zero_logits_supported
+     prefill_active = (
+@@ -410,6 +432,9 @@ def install_runtime_optimizations(
+             ),
+         ),
+     }
++    # Only single-sequence prompt batches are subdivided on the Nano path.
++    if prefill_active and nano_prompt and execution.prompt_concurrency == 1:
++        capabilities["pipeline_prefill_overlap"]["guard_step_size"] = _NANO_PROMPT_CHUNK
+     if not sampling_active:
+         yield capabilities
+         return
+@@ -491,15 +516,13 @@ def install_runtime_optimizations(
+         else:
+             tokens_array = mx.array(tokens)
+ 
+-        # ``prefill_step_size`` is already the memory-admitted chunk size used
+-        # by MLX-LM and the rank prefill guard. Dividing it by the world size
+-        # here made a two-rank 4096-token deployment execute 2048-token chunks,
+-        # doubling every cache-state barrier and send boundary on long prompts.
+-        #
+-        # Staggering still overlaps adjacent stages: it is the rank offset in
+-        # ``pipeline_prefill_schedule`` that creates fill/steady/drain, not a
+-        # private reduction of the guarded compute chunk.
++        # BatchGenerator already slices to one outer step. Subdivide only a
++        # single Nano sequence, keeping the outer progress and cache boundaries.
+         step = max(1, int(instance.prefill_step_size))
++        forward_options = {}
++        if nano_prompt and len(tokens) == 1:
++            step = min(step, _NANO_PROMPT_CHUNK)
++            forward_options["skip_logits"] = True
+         schedule = pipeline_prefill_schedule(
+             int(tokens_array.shape[1]),
+             step,
+@@ -516,6 +539,7 @@ def install_runtime_optimizations(
+                     instance.model(
+                         tokens_array[:, slot.start : slot.end],
+                         cache=instance.prompt_cache,
++                        **forward_options,
+                     )
+                 finally:
+                     local_state.queue_prefill_sends = False
+diff --git a/omlx/patches/mistral_large5/language.py b/omlx/patches/mistral_large5/language.py
+index 36d4619a6433f42a8ed10cb77024b8a1cc0ee6d5..7668fe62080e2dff90c974fe2ff87c1c2765eef3 100644
+--- a/omlx/patches/mistral_large5/language.py
++++ b/omlx/patches/mistral_large5/language.py
+@@ -9,6 +9,7 @@ import mlx.core as mx
+ import mlx.nn as nn
+ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+ from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
++from mlx_lm.models.pipeline import PipelineMixin
+ from mlx_vlm.models.base import LanguageModelOutput
+ from mlx_vlm.speculative.cache_state import _trim_append_caches
+ 
+@@ -187,28 +188,35 @@ class MistralLarge5DecoderLayer(nn.Module):
+         return streams, next_topk
+ 
+ 
+-class MistralLarge5Model(nn.Module):
++class MistralLarge5Model(PipelineMixin, nn.Module):
+     """Mistral Large 5 trunk with 3-stream wide residuals and hybrid GDP/DSA blocks."""
+ 
+-    def __init__(self, config: TextConfig) -> None:
++    def __init__(
++        self, config: TextConfig, pipeline_group: mx.distributed.Group | None = None
++    ) -> None:
+         super().__init__()
+         self.config = config
+         self.specs = config.layer_specs()
+         self.num_residual_streams = config.num_residual_streams
+ 
+         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+-        self.layers = [
+-            MistralLarge5DecoderLayer(config, spec) for spec in self.specs
++        if pipeline_group is not None:
++            # PipelineMixin needs a full-length list to assign global layer numbers.
++            self.layers = [None] * len(self.specs)
++            self.pipeline(pipeline_group)
++        self.layers = [None] * self.start_idx + [
++            MistralLarge5DecoderLayer(config, spec)
++            for spec in self.specs[self.start_idx : self.end_idx]
+         ]
+         self.wide_residual_readout = WideResidualReadout(config.num_residual_streams)
+         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+-
++        layers = self.pipeline_layers
+         self.fa_idx = next(
+-            (i for i, spec in enumerate(self.specs) if not spec.is_linear_attention),
++            (i for i, layer in enumerate(layers) if not layer.is_linear_attention),
+             None,
+         )
+         self.ssm_idx = next(
+-            (i for i, spec in enumerate(self.specs) if spec.is_linear_attention),
++            (i for i, layer in enumerate(layers) if layer.is_linear_attention),
+             None,
+         )
+ 
+@@ -225,9 +233,8 @@ class MistralLarge5Model(nn.Module):
+             assert inputs is not None
+             h = self.embed_tokens(inputs)
+ 
+-        layer_caches: list[Any] = (
+-            cache if cache is not None else [None] * len(self.layers)
+-        )
++        layers = self.pipeline_layers if self.pipeline_size > 1 else self.layers
++        layer_caches: list[Any] = cache if cache is not None else [None] * len(layers)
+ 
+         fa_mask: Any | None = None
+         if self.fa_idx is not None:
+@@ -245,9 +252,12 @@ class MistralLarge5Model(nn.Module):
+             mx.expand_dims(h, axis=-2),
+             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
+         )
++        if self.pipeline_rank < self.pipeline_size - 1:
++            streams = mx.distributed.recv_like(streams, self.pipeline_rank + 1)
++            mx.eval(streams)
+ 
+         shared_topk: mx.array | None = None
+-        for layer, layer_cache in zip(self.layers, layer_caches):
++        for layer, layer_cache in zip(layers, layer_caches):
+             mask = ssm_mask if layer.is_linear_attention else fa_mask
+             streams, shared_topk = layer(
+                 streams,
+@@ -257,18 +267,28 @@ class MistralLarge5Model(nn.Module):
+                 gdn_sink=gdn_sink,
+             )
+ 
+-        return self.wide_residual_readout.read_normed(streams, self.norm)
++        if self.pipeline_rank:
++            # Prompt processing can discard logits and evaluate only the caches.
++            mx.eval(mx.distributed.send(mx.contiguous(streams), self.pipeline_rank - 1))
++        output = self.wide_residual_readout.read_normed(streams, self.norm)
++        if self.pipeline_size > 1:
++            gathered = mx.distributed.all_gather(output)
++            mx.eval(gathered)
++            return gathered[: output.shape[0]]
++        return output
+ 
+ 
+ class LanguageModel(nn.Module):
+     """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
+ 
+-    def __init__(self, config: TextConfig) -> None:
++    def __init__(
++        self, config: TextConfig, pipeline_group: mx.distributed.Group | None = None
++    ) -> None:
+         super().__init__()
+         self.args = config
+         self.config = config
+         self.model_type = config.model_type
+-        self.model = MistralLarge5Model(config)
++        self.model = MistralLarge5Model(config, pipeline_group)
+         self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
+         self._omlx_mtp_decode_enabled = False
+         self._omlx_mtp_chain = False
+@@ -313,7 +333,7 @@ class LanguageModel(nn.Module):
+ 
+     def make_cache(self) -> list[Any]:
+         caches: list[Any] = []
+-        for layer in self.model.layers:
++        for layer in self.model.pipeline_layers:
+             if layer.is_linear_attention:
+                 caches.append(ArraysCache(size=2))
+             elif layer.has_indexer:
+diff --git a/omlx/patches/mistral_large5/loading.py b/omlx/patches/mistral_large5/loading.py
+index e2254388b070d29e41613809c15c9f4e190085f9..3747cd53742b118fb6139abbf181f9228ef77bf7 100644
+--- a/omlx/patches/mistral_large5/loading.py
++++ b/omlx/patches/mistral_large5/loading.py
+@@ -63,6 +63,7 @@ def _compact_candidates(config: ModelConfig) -> dict[str, int]:
+ 
+ 
+ _VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
++_MTP_PREFIX = "language_model.mtp."
+ 
+ 
+ def load(
+@@ -86,15 +87,36 @@ def load(
+         config.vision_config = None
+ 
+     model = Model(config)
++    load_weights(
++        model,
++        model_path,
++        lazy=lazy,
++        mtp_requested=bool(load_mtp or is_mtp_active()),
++        load_vision=load_vision,
++    )
++    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
++    return model, processor
+ 
++
++def load_weights(
++    model: Model,
++    model_path: Path,
++    *,
++    lazy: bool = False,
++    mtp_requested: bool = False,
++    load_vision: bool = False,
++    excluded_layers: tuple[int, ...] = (),
++) -> None:
++    """Load the selected text layers and optional heads from a converted checkpoint."""
++    config = model.config
+     shards = sorted(model_path.glob("*.safetensors"))
+     if not shards:
+         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
+ 
+-    mtp_requested = bool(load_mtp or is_mtp_active())
+     skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
+     if not mtp_requested:
+-        skipped += ("language_model.mtp.",)
++        skipped += (_MTP_PREFIX,)
++    skipped += tuple(f"language_model.model.layers.{i}." for i in excluded_layers)
+     weights: dict[str, mx.array] = {}
+     has_mtp_weights = False
+     pending = (
+@@ -119,13 +141,10 @@ def load(
+         if (pending or packed) and weights.keys() & values.keys():
+             raise ValueError("Duplicate tensor names across checkpoint shards")
+         for key in values:
+-            if key.startswith("language_model.mtp."):
+-                if mtp_requested:
+-                    has_mtp_weights = True
+-                    weights[key] = values[key]
+-                continue
+-            if not load_vision and key.startswith(_VISION_WEIGHT_PREFIXES):
++            if key.startswith(skipped):
+                 continue
++            if key.startswith(_MTP_PREFIX):
++                has_mtp_weights = True
+             weights[key] = values[key]
+         del values
+         if pending:
+@@ -159,6 +178,3 @@ def load(
+         get_mtp_depth(),
+         depth_fixed=is_mtp_depth_fixed(),
+     )
+-
+-    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
+-    return model, processor
+diff --git a/omlx/patches/mistral_large5/model.py b/omlx/patches/mistral_large5/model.py
+index 66cc4e6e515a2bd7fe3940d1ba3b6a5296a24301..5afb7846d136a6ccd7278bd8e93419ce8ee7ce39 100644
+--- a/omlx/patches/mistral_large5/model.py
++++ b/omlx/patches/mistral_large5/model.py
+@@ -17,11 +17,13 @@ class Model(nn.Module):
+ 
+     bf16_only_prefixes = ("vision_tower.", "multi_modal_projector.")
+ 
+-    def __init__(self, config: ModelConfig) -> None:
++    def __init__(
++        self, config: ModelConfig, *, pipeline_group: mx.distributed.Group | None = None
++    ) -> None:
+         super().__init__()
+         self.config = config
+         self.model_type = config.model_type
+-        self.language_model = LanguageModel(config.text_config)
++        self.language_model = LanguageModel(config.text_config, pipeline_group)
+         if config.vision_config is not None:
+             self.vision_tower: nn.Module | None = build_vision_tower(
+                 config.vision_config
+diff --git a/omlx/patches/mistral_large5/pipeline.py b/omlx/patches/mistral_large5/pipeline.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ff3f286eec27c8fe8c93f60fd9c2c8db124781
+--- /dev/null
++++ b/omlx/patches/mistral_large5/pipeline.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Text-only MLX-LM pipeline stages for converted NemoChonk Nano checkpoints."""
++
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++
++import mlx.core as mx
++import mlx_lm.models
++from mlx.utils import tree_flatten
++
++from ...cluster.progressive_loading import materialize_parameters_progressively
++from .config import ModelConfig
++from .language import MistralLarge5DecoderLayer, MistralLarge5Model
++from .loading import _MTP_PREFIX, _VISION_WEIGHT_PREFIXES, load_weights
++from .model import Model as MultimodalModel
++
++CLUSTER_UNLOADED_WEIGHT_PREFIXES = (*_VISION_WEIGHT_PREFIXES, _MTP_PREFIX)
++SUPPORTS_PIPELINE = True
++
++
++def register() -> None:
++    """Expose the same stage implementation to the cluster planner and worker."""
++    module = sys.modules[__name__]
++    sys.modules["mlx_lm.models.mistral_large5"] = module
++    mlx_lm.models.mistral_large5 = module
++
++
++class ModelArgs(ModelConfig):
++    """The converted Nano text layout with self-contained sparse indexers."""
++
++    @classmethod
++    def from_dict(cls, raw: dict) -> ModelArgs:
++        config = super().from_dict(raw)
++        text = config.text_config
++        quant = config.quantization or {}
++        if (
++            text.num_hidden_layers != 40
++            or text.num_residual_streams != 3
++            or len(text.layer_types) != text.num_hidden_layers
++            or len(text.ffn_layer_types) != text.num_hidden_layers
++            or quant.get("mode") != "affine"
++            or quant.get("bits") != 4
++        ):
++            raise ValueError("NemoChonk pipeline requires a converted Nano oQ4e model")
++        if any(
++            not layer.is_linear_attention and not layer.has_indexer
++            for layer in text.layer_specs()
++        ):
++            raise ValueError("NemoChonk pipeline requires independent sparse indexers")
++        config.vision_config = None
++        return config
++
++
++class Model(MultimodalModel):
++    """MLX-LM interface to the assigned text decoder and its local caches."""
++
++    _omlx_supports_rank_zero_logits = True
++
++    @property
++    def model(self) -> MistralLarge5Model:
++        return self.language_model.model
++
++    @property
++    def layers(self) -> list[MistralLarge5DecoderLayer]:
++        return self.model.pipeline_layers
++
++    @property
++    def _omlx_output_vocab_size(self) -> int:
++        return self.config.vocab_size
++
++    def make_cache(self) -> list:
++        return self.language_model.make_cache()
++
++    def _omlx_stage_cache_bytes(self, dtype_size: float) -> tuple[int, int]:
++        """Per-token attention storage and fixed recurrent state for this stage."""
++        per_token = fixed = 0
++        for layer in self.layers:
++            attn = layer.self_attn
++            if layer.is_linear_attention:
++                # GDP keeps an fp32 recurrent matrix and a short input history.
++                fixed += attn.num_v_heads * attn.head_k_dim * attn.head_v_dim * 4
++                fixed += (attn.conv_kernel_size - 1) * attn.conv_dim * dtype_size
++            else:
++                per_token += (attn.k_size + attn.v_size) * dtype_size
++                # Sparse MQA stores just one key and a zero-width value per index.
++                if attn.indexer is not None:
++                    per_token += attn.indexer.head_dim * dtype_size
++        return int(per_token), int(fixed)
++
++    def __call__(
++        self,
++        inputs: mx.array,
++        cache: list | None = None,
++        skip_logits: bool = False,
++        **kwargs,
++    ) -> mx.array:
++        return self.language_model(
++            inputs, cache=cache, skip_logits=skip_logits, **kwargs
++        ).logits
++
++
++def load_pipeline_stage(
++    model_path: str | Path,
++    group: mx.distributed.Group,
++    *,
++    engram_ssd_offload: bool = False,
++) -> Model:
++    """Apply the worker's layer assignment before reading any tensor data."""
++    root = Path(model_path)
++    config = ModelArgs.from_dict(json.loads((root / "config.json").read_text()))
++    model = Model(config, pipeline_group=group)
++    stage = model.model
++    excluded = tuple(
++        i
++        for i in range(config.text_config.num_hidden_layers)
++        if not stage.start_idx <= i < stage.end_idx
++    )
++    # MLX filename loads are lazy. File-object loads eagerly read a full shard.
++    load_weights(model, root, lazy=True, excluded_layers=excluded)
++    materialize_parameters_progressively(
++        model.parameters(), mx_module=mx, tree_flatten=tree_flatten
++    )
++    return model
+diff --git a/omlx/utils/model_loading.py b/omlx/utils/model_loading.py
+index daaceead8281827f2d86a6238f9e1ee989eda64f..a1cd22ac9f5441acc7465012b50567bf53b8db76 100644
+--- a/omlx/utils/model_loading.py
++++ b/omlx/utils/model_loading.py
+@@ -836,6 +836,10 @@ def maybe_apply_pre_load_patches(
+ 
+         if apply_deepseek_v41_mlx_lm_patch():
+             logger.info("DeepSeek V4.1 mlx-lm registration applied for %s", model_name)
++    if not for_vlm and model_type == "mistral_large5":
++        from ..patches.mistral_large5.pipeline import register
++
++        register()
+     if (
+         isinstance(model_type, str)
+         and model_type.startswith("deepseek_v4")
+diff --git a/tests/test_cluster_performance.py b/tests/test_cluster_performance.py
+index f8548e1f350220a288c0ab3c0e09c6cce14221a8..05e5dfdf917d8633ca75ba202466c749c5ffcf2b 100644
+--- a/tests/test_cluster_performance.py
++++ b/tests/test_cluster_performance.py
+@@ -681,6 +681,83 @@ def test_staggered_prompt_queues_and_flushes_every_real_chunk(monkeypatch):
+     assert mlx_generate.PromptProcessingBatch.prompt is original_prompt
+ 
+ 
++@pytest.mark.parametrize("concurrency, guard_step", [(1, 128), (2, 512)])
++def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(
++    monkeypatch, concurrency, guard_step
++):
++    sent = []
++    monkeypatch.setattr(
++        mx.distributed, "send", lambda x, dst: sent.append((dst, x.tolist())) or x
++    )
++
++    class Nano:
++        model_type = "mistral_large5"
++        _omlx_supports_rank_zero_logits = True
++        _omlx_output_vocab_size = 32
++
++        def __init__(self):
++            self.model = _ValidatedPipeline()
++            self.model.pipeline_rank = 1
++            self.projections = []
++
++        def __call__(self, inputs, cache=None, skip_logits=False):
++            self.projections.append(not skip_logits)
++            return self.model(inputs, cache=cache)
++
++    model = Nano()
++    batch = SimpleNamespace(
++        model=model,
++        uids=[7],
++        tokens=[[9]],
++        prefill_step_size=512,
++        prompt_cache=[SimpleNamespace(state=mx.array([0]))],
++    )
++    tokens = list(range(257))
++    settings = replace(
++        execution_profile("interactive"),
++        prefill_step_size=512,
++        prompt_concurrency=concurrency,
++    )
++    with install_runtime_optimizations(
++        model, _WorkerGroup(), settings, batchable=True
++    ) as capabilities:
++        overlap = capabilities["pipeline_prefill_overlap"]
++        assert overlap.get("guard_step_size", settings.prefill_step_size) == guard_step
++        mlx_generate.PromptProcessingBatch.prompt(batch, [tokens])
++    assert batch.prefill_step_size == 512
++    assert sent == [(0, [tokens[:128]]), (0, [tokens[128:256]]), (0, [[256]])]
++    assert model.projections == [False, False, False]
++    assert batch.tokens == [[9, *tokens]]
++
++    with install_runtime_optimizations(
++        model, _WorkerGroup(), settings, batchable=False
++    ) as capabilities:
++        assert "guard_step_size" not in capabilities["pipeline_prefill_overlap"]
++
++
++def test_nano_prefill_disagreement_keeps_both_ranks_on_stock_prompt(monkeypatch):
++    emitted = []
++
++    def unanimous(votes, group):
++        emitted.append(votes)
++        return votes + votes
++
++    monkeypatch.setattr(mx.distributed, "all_sum", unanimous)
++    common = {"rank_zero_logits": True, "sampling": True}
++    prompts = ("nano_prompt", "prompt")
++    for prompt in prompts:
++        local = {prompt: True, **common}
++        assert _agree_across_ranks(_Group(), local) == local
++    assert [v.tolist() for v in emitted] == [[-1, 1, 1], [1, 1, 1]]
++
++    monkeypatch.setattr(
++        mx.distributed, "all_sum", lambda votes, group: emitted[0] + emitted[1]
++    )
++    for prompt in prompts:
++        result = _agree_across_ranks(_Group(), {prompt: True, **common})
++        assert result == {prompt: False, **common}
++
++
+ def test_staggered_prompt_matches_stock_chunking_padding_and_cache_lifecycle(
+     monkeypatch,
+ ):
+diff --git a/tests/test_cluster_prefill_guard.py b/tests/test_cluster_prefill_guard.py
+index 01c220be723bdb337f6eda5f336893857fd47378..d3060228dde06e4dd8792135e413aae55e10ade9 100644
+--- a/tests/test_cluster_prefill_guard.py
++++ b/tests/test_cluster_prefill_guard.py
+@@ -3,10 +3,15 @@
+ 
+ from __future__ import annotations
+ 
++from types import SimpleNamespace as NS
++
++import mlx.core as mx
+ import pytest
++from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+ 
+ from omlx.cluster.prefill_guard import RankPrefillGuard, build_guard, rank_monitor
+ from omlx.exceptions import PrefillMemoryExceededError
++from omlx.patches.mistral_large5.pipeline import Model
+ 
+ GiB = 1024**3
+ 
+@@ -183,3 +188,55 @@ def test_build_guard_survives_a_host_with_no_enforcer(monkeypatch):
+ 
+     monkeypatch.setattr("omlx.cluster.memory_guard.ceiling_breakdown", _boom)
+     assert not build_guard(_Model(), rank=0).active
++
++
++class _NanoStage:
++    dtype = mx.float16
++    config = NS(
++        num_hidden_layers=40,
++        num_attention_heads=16,
++        num_key_value_heads=1,
++        head_dim=256,
++    )
++    _omlx_stage_cache_bytes = Model._omlx_stage_cache_bytes
++
++    def __init__(self):
++        gdp = NS(
++            num_v_heads=24,
++            head_k_dim=128,
++            head_v_dim=64,
++            conv_kernel_size=4,
++            conv_dim=16896,
++        )
++        mqa = NS(k_size=256, v_size=256, indexer=NS(head_dim=128))
++        self.layers = [
++            NS(is_linear_attention=True, self_attn=gdp) for _ in range(16)
++        ] + [NS(is_linear_attention=False, self_attn=mqa) for _ in range(4)]
++
++    def make_cache(self):
++        return [ArraysCache(size=2) for _ in range(16)] + [
++            CacheList(KVCache(), KVCache()) for _ in range(4)
++        ]
++
++
++def test_nano_stage_counts_indexer_keys_and_fixed_state_once():
++    model = _NanoStage()
++    assert model._omlx_stage_cache_bytes(2) == (5120, 14_204_928)
++    monitor = rank_monitor(model, layer_count=20)
++    assert monitor.estimate_prompt_kv_bytes(65536) == 320 * 1024**2
++    assert monitor.estimate_resident_kv_bytes(65536) == 349_749_248
++
++
++@pytest.mark.parametrize("layers, tp", [(19, 1), (20, 2)])
++def test_nano_mismatched_stage_or_tensor_split_keeps_generic_estimate(layers, tp):
++    monitor = rank_monitor(_NanoStage(), layer_count=layers, tensor_parallel_size=tp)
++    assert monitor.estimate_resident_kv_bytes(65536) == 512 * 1024**2
++
++
++def test_nano_guard_still_rejects_a_prompt_over_budget():
++    monitor = rank_monitor(_NanoStage(), layer_count=20)
++    peak = int(monitor.estimate_prefill_peak_bytes(65536, 128))
++    guard = RankPrefillGuard(monitor, ceiling_bytes=GiB, prefill_step_size=128)
++    guard.check(65536, current_usage_bytes=GiB - peak)
++    with pytest.raises(PrefillMemoryExceededError):
++        guard.check(65536, current_usage_bytes=GiB - peak + 1)
+diff --git a/tests/test_mistral_large5.py b/tests/test_mistral_large5.py
+index 54114f9357e53c630b61f2bf4d68d87ad9f683e8..9e3377f42a5d0cb63781b2ae7f538eb996657a8e 100644
+--- a/tests/test_mistral_large5.py
++++ b/tests/test_mistral_large5.py
+@@ -21,6 +21,15 @@ from omlx.adapter.output_parser import detect_output_parser
+ from omlx.api.thinking import prompt_opens_thinking
+ from omlx.api.utils import chat_template_preserves_mid_system
+ from omlx.cache.paged_ssd_cache import numerics_revision_for_model
++from omlx.cluster.pipeline_compat import (
++    install_pipeline_compatibility,
++    pipeline_assignment_is_honored,
++)
++from omlx.cluster.planner import (
++    NodeBudget,
++    complete_model_layout,
++    plan_proportional_pipeline,
++)
+ from omlx.custom_kernels.nax import is_nax_available
+ from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+ from omlx.model_discovery import estimate_model_size
+@@ -31,6 +40,7 @@ from omlx.patches.mistral_large5 import language as mistral5_language
+ from omlx.patches.mistral_large5 import loading as mistral5_loading
+ from omlx.patches.mistral_large5 import moe as mistral5_moe
+ from omlx.patches.mistral_large5 import oq as mistral5_oq
++from omlx.patches.mistral_large5 import pipeline as mistral5_pipeline
+ from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
+ from omlx.patches.mistral_large5 import sparse_mqa_metal3
+ from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
+@@ -1086,6 +1096,114 @@ def test_load_skips_the_vision_encoder_and_unrequested_mtp(
+     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
+ 
+ 
++def test_nano_pipeline_matches_local_prefill_and_decode(tmp_path, monkeypatch):
++    cfg = _tiny_config(with_vision=True, pattern=NEMOCHONK_PATTERN, index_topk=4)
++    cfg.quantization = {
++        "mode": "affine",
++        "group_size": 32,
++        "bits": 4,
++        "language_model.lm_head": {"mode": "affine", "group_size": 64, "bits": 8},
++    }
++    full = Model(cfg)
++    nn.quantize(
++        full.language_model,
++        group_size=32,
++        bits=4,
++        class_predicate=lambda path, module: hasattr(module, "to_quantized")
++        and cfg.quantization.get("language_model." + path, True),
++    )
++    full.language_model.attach_mtp()
++    full.eval()
++    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
++    mx.save_safetensors(
++        str(tmp_path / "model.safetensors"), dict(tree_flatten(full.parameters()))
++    )
++    layout = complete_model_layout(tmp_path)
++    assert layout.supports_pipeline and not layout.supports_tensor_parallel
++    assert layout.activation_bytes_per_token == 3 * 64 * 2
++    assert layout.kv_bytes_per_token_per_layer == 32
++    nodes = [NodeBudget(str(i), 2**30, rank=i) for i in range(2)]
++    plan = plan_proportional_pipeline(layout, nodes)
++
++    names = {}
++    batches = []
++    original_load, original_eval = mx.load, mx.eval
++
++    def track_load(path):
++        assert isinstance(path, str)
++        values = original_load(path)
++        names.update({id(array): key for key, array in values.items()})
++        return values
++
++    def track_eval(*arrays):
++        batch = {names[id(array)] for array in arrays if id(array) in names}
++        if batch:
++            batches.append(batch)
++        return original_eval(*arrays)
++
++    monkeypatch.setattr(mx, "load", track_load)
++    monkeypatch.setattr(mx, "eval", track_eval)
++    stages = []
++    with install_pipeline_compatibility(plan.assignments):
++        assert pipeline_assignment_is_honored(tmp_path)
++        for rank, start in ((1, 0), (0, 20)):
++            names.clear()
++            batches.clear()
++            group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
++            stage = mistral5_pipeline.load_pipeline_stage(tmp_path, group)
++            loaded = set().union(*batches)
++            assert {k for k, _ in tree_flatten(stage.parameters())} == loaded
++            assert len(batches) == 21
++            for i, batch in enumerate(batches[1:], start):
++                assert all(
++                    k.startswith(f"language_model.model.layers.{i}.") for k in batch
++                )
++            assert not any(
++                k.startswith(mistral5_pipeline.CLUSTER_UNLOADED_WEIGHT_PREFIXES)
++                for k in loaded
++            )
++            assert [layer.layer_idx for layer in stage.layers] == list(
++                range(start, start + 20)
++            )
++            assert len(stage.make_cache()) == 20
++            stages.append(stage)
++
++    early, late = stages
++    handoff = []
++
++    def send(value, dst):
++        assert dst == 0 and value.shape[2:] == (3, 64)
++        handoff.append(value)
++        return value
++
++    def receive(like, src):
++        assert src == 1
++        value = handoff.pop()
++        assert value.shape == like.shape and value.dtype == like.dtype
++        return value
++
++    monkeypatch.setattr(mx.distributed, "send", send)
++    monkeypatch.setattr(mx.distributed, "recv_like", receive)
++    monkeypatch.setattr(mx.distributed, "all_gather", lambda x: x)
++    full_cache = full.language_model.make_cache()
++    early_cache, late_cache = early.make_cache(), late.make_cache()
++    for chunk in ([1, 2, 3], [4, 5, 6], [7]):
++        ids = mx.array([chunk])
++        reference = full(ids, cache=full_cache).logits
++        early(ids, cache=early_cache, skip_logits=True)
++        actual = late(ids, cache=late_cache)
++        assert mx.allclose(reference, actual, rtol=1e-5, atol=1e-5).item()
++        assert not handoff
++
++
++def test_nano_pipeline_rejects_shared_index_state():
++    config = _tiny_config(pattern=NEMOCHONK_PATTERN)
++    config.quantization = {"mode": "affine", "bits": 4, "group_size": 64}
++    config.text_config.index_topk_pattern[22] = "S"
++    with pytest.raises(ValueError, match="independent sparse indexers"):
++        mistral5_pipeline.ModelArgs.from_dict(config.to_dict())
++
++
+ _RELEASE_VOCAB = 128
+ _RELEASE_SPECIALS = [
+     "<unk>",
