@@ -11,7 +11,7 @@ The two patch files in this directory contain the changes we submitted upstream,
 
 Use a native Apple silicon terminal as your normal user. Both builds need Git, Xcode Command Line Tools, [uv](https://docs.astral.sh/uv/getting-started/installation/), internet access and room for a separate checkout and virtual environment. EXO also needs Xcode with the Metal toolchain, recent stable Rust and Cargo, Node 22.13+ and npm. Run from the NemoSplit checkout root.
 
-For oMLX with the cluster dependencies and Python 3.12, run
+For oMLX on macOS 15 or later with the cluster dependencies and Python 3.12, run
 
 ```bash
 bash setup.sh omlx --check
@@ -48,6 +48,6 @@ Review network settings before launching either server. EXO can bind its API on 
 
 Each destination includes the revision. Rerunning the same command checks the existing source and imports. If a build was interrupted or the checkout has edits, inspect it and move the entire folder aside before trying again. Keep the old folder until you have saved any changes. The standalone runner and installed macOS apps stay in place.
 
-We verified the source-only path with both public Git revisions and reconstructed both trees from their base commits and bundled patches. Offline installer tests use temporary Git repositories and substitute build tools. They do not certify a fresh macOS build or the dashboard workflows.
+On two M4 Max Mac Studios running macOS 27.3.1, both source-only commands fetched the pinned Git revisions in temporary home directories and passed a second time on the same checkouts. The build checks stopped at a missing `uv` on the test shells’ paths. We also reconstructed both trees from their base commits and bundled patches. The 27 offline setup tests on each Mac used temporary fixtures and substitute build tools. A full build from these installers and subsequent dashboard startup remain unverified.
 
 The patches modify [oMLX](https://github.com/jundot/omlx) and [EXO](https://github.com/exo-explore/exo). See [LICENSE-omlx](LICENSE-omlx), [NOTICE-omlx](NOTICE-omlx) and [LICENSE-exo](LICENSE-exo) for attribution and licensing.

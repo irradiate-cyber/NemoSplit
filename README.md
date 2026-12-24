@@ -240,7 +240,7 @@ This removes only the alias. The macOS RDMA switch stays on. The scripts leave m
 
 ## Test the oMLX fork
 
-The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/72fcdb6a86802adc1cce42e47039ad80d804f164) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). NemoSplit’s `setup.sh` still installs its own runtime. The fork is a separate source checkout. Download the ZIP above or run these commands in a fresh directory on each Mac to inspect the same code.
+The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/72fcdb6a86802adc1cce42e47039ad80d804f164) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). Run `bash setup.sh omlx` for a separate build of the fork. The `worker` and `controller` commands install the standalone NemoSplit runtime. To inspect the fork without building it, download the ZIP above or run these commands in a fresh directory on each Mac.
 
 ```zsh
 git clone --no-checkout https://github.com/irradiate-cyber/omlx.git omlx-nano

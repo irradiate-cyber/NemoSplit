@@ -4,6 +4,8 @@ Two 36 GiB M4 Max Mac Studios, one Thunderbolt 5 cable, macOS 27.3.1 and the [ML
 
 [Copy the test prompts](#copy-the-test-prompts) · [Web panel and EXO API](#web-panel-and-exo-api) · [TCP and RDMA](#tcp-and-rdma) · [Recalculate the results](#recalculate-the-results) · [Irradiate blog](https://www.irradiatellc.com/blog)
 
+The [native EXO decoder test](exo-native/README.md) and [oMLX dashboard API trials](dashboard/README.md) use the proposed upstream code. The web panel below uses NemoSplit’s own controller.
+
 For a separate test of [pipelined TCP and single-Mac SSD expert offload](experiments/README.md), see the historical prototype measurements and reproduction scripts. In that experiment, 8K model time to first token fell from 29.81 to 13.00 seconds with pipelining.
 
 ## Web panel and EXO API
