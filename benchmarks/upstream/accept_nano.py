@@ -196,6 +196,95 @@ def garden(model, tok, args, before):
     print(outputs[0], flush=True)
 
 
+RECALL_HASHES = {
+    512: "6413b43fc81f5cb7ac7d53ca47bd1ba5f9ee792fba6a8460826c5ce76fd81b45",
+    8192: "76f2822c43c7fc8627f4d1bc3e4d0c197c4ed0e4199fc59cdf8e321bfaa0f77c",
+    16384: "f4092bcf197b82a98af180586142d70ee61f786a233e731204000a0269acc300",
+    32768: "f3855f0dc07bc39c644e1fc4e0f32e4958ece163e3c84a214f39e468083bb887",
+    65536: "f07fe03f7b8444f22c828c9af40997e5f941232eb77b7bc5bc154727db8cb115",
+}
+
+
+def recall_input(tok, n):
+    text = ("The special object in the archive is a violet compass. "
+            "Read the intervening records. RECORDS_BEGIN RECORDS_END "
+            "What is the special object in the archive? Reply with only its color and noun.")
+    rendered = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False,
+                                       add_generation_prompt=True, reasoning_effort="low")
+    base = tok.encode(rendered, add_special_tokens=False)
+    sentinel = tok.encode(" RECORDS_END", add_special_tokens=False)
+    cut, = [i for i in range(len(base)) if base[i:i+len(sentinel)] == sentinel]
+    fill = tok.encode("".join(f" Record {i} describes a cedar tree near a river.\n"
+                              for i in range(400)), add_special_tokens=False)
+    ids = base[:cut] + (fill * (1 + n//len(fill)))[:n-len(base)] + base[cut:]
+    if len(ids) != n or digest(ids).hex() != RECALL_HASHES[n]:
+        raise ValueError(f"Prompt mismatch at {n}")
+    return ids
+
+
+def long_recall(model, tok, args, before):
+    prompts = {n: recall_input(tok, n) for n in RECALL_HASHES}
+    for n, ids in prompts.items():
+        cache, out = model.make_cache(), []
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        if mx.distributed.all_gather(mx.array([n], dtype=mx.int32)).tolist() != [n, n]:
+            raise RuntimeError("Trial mismatch")
+        base = process_reads()
+        start = time.perf_counter()
+        for pos in range(0, n, 128):
+            final = pos + 128 == n
+            logits = model(mx.array([ids[pos:pos+128]], dtype=mx.int32),
+                           cache=cache, skip_logits=not final)
+            if not final:
+                mx.eval(logits, [c.state for c in cache])
+                if (pos + 128) % 4096 == 0:
+                    print(f"Prefill {pos+128}/{n} in {time.perf_counter()-start:.2f}s", flush=True)
+                del logits
+        for step in range(96):
+            if step:
+                logits = model(mx.array([out[-1:]], dtype=mx.int32), cache=cache)
+            last = logits[0, -1]
+            if not mx.all(mx.isfinite(last)).item():
+                raise ValueError("Nonfinite logits")
+            out.append(int(mx.argmax(last).item()))
+            if step == 0:
+                first = time.perf_counter()
+            del last, logits
+            if out[-1] == 2:
+                break
+        end = time.perf_counter()
+        reads, peak = process_reads()-base, mx.get_peak_memory()
+        offsets = [c.offset for item in cache for c in getattr(item, "caches", (item,))
+                   if type(c).__name__ == "KVCache"]
+        offset_ok = bool(offsets) and set(offsets) == {n + len(out) - 1}
+        answer = tok.decode(out, skip_special_tokens=False).split("[/THINK]")[-1].removesuffix("</s>").strip()
+        correct = answer.lower() == "violet compass"
+        _, after, pressure = memory()
+        record = digest(ids) + digest(out) + struct.pack(
+            ">QQiiii", reads, peak, after-before, pressure, int(correct), int(offset_ok))
+        both = bytes(mx.distributed.all_gather(mx.array(list(record), dtype=mx.int32)).tolist())
+        other = both[len(record):] if args.rank == 0 else both[:len(record)]
+        if len(both) != 2*len(record) or other[:64] != record[:64]:
+            raise RuntimeError("Ranks disagree on prompt or generated tokens")
+        io, mem, swaps, level, ok, aligned = struct.unpack(">QQiiii", other[64:])
+        rate = (len(out)-1)/(end-first)
+        report(rank=args.rank, backend=args.backend, n=n, tokens=len(out), eos=out[-1] == 2,
+               answer=answer, correct=correct, offsets=offsets, peer_offset_ok=aligned,
+               ttft_s=first-start, decode_tps=rate, input_sha256=digest(ids).hex(),
+               output_sha256=digest(out).hex(), process_read_B=reads, peer_read_B=io,
+               peak_B=peak, peer_peak_B=mem, swapouts=after-before, pressure=pressure,
+               peer_swapouts=swaps, peer_pressure=level)
+        if after != before or swaps or pressure != 1 or level != 1:
+            raise MemoryError("Pressure or swap guard stopped this run")
+        if not offset_ok or not aligned:
+            raise RuntimeError("Wrong cache offset")
+        print(f"RECALL {args.backend} {n} {len(out)} out {first-start:.4f}s "
+              f"{rate:.4f} tok/s {correct and bool(ok)}", flush=True)
+        del cache
+    print(f"DONE {args.backend} rank {args.rank} all five lengths", flush=True)
+
+
 def run(args):
     if Path(omlx.__file__).resolve().parent != Path(__file__).resolve().parent / "omlx":
         raise RuntimeError("Expected oMLX source next to this script")
@@ -216,7 +305,8 @@ def run(args):
             or layout.kv_bytes_per_token_per_layer != 256):
         raise RuntimeError("Unexpected checkpoint layout or missing patch")
     plan = plan_proportional_pipeline(
-        layout, [NodeBudget(str(i), capacity, rank=i) for i in (0, 1)], context_tokens=8192
+        layout, [NodeBudget(str(i), capacity, rank=i) for i in (0, 1)],
+        context_tokens=67584 if args.long else 8192
     )
     stage = next(a for a in plan.assignments if a.rank == args.rank)
     if stage.layer_count != 20 or stage.ssd_weight_bytes:
@@ -245,7 +335,8 @@ def run(args):
         if budget <= 0:
             raise MemoryError("Rank memory ceiling unavailable")
         finished = threading.Event()
-        threading.Thread(target=watch, args=(before, finished, 240 if args.garden else 180), daemon=True).start()
+        timeout = 1800 if args.long else (240 if args.garden else 180)
+        threading.Thread(target=watch, args=(before, finished, timeout), daemon=True).start()
         with tempfile.TemporaryDirectory() as name, ExitStack() as resources:
             group = connect(args, name)
             if args.wire:
@@ -265,9 +356,9 @@ def run(args):
                 raise RuntimeError("Measured weights or cache length differ from plan")
             if tokenizer.encode(prompt, add_special_tokens=False) != ids:
                 raise RuntimeError("Tokenizer changed")
-            if args.garden:
+            if args.garden or args.long:
                 del cache
-                garden(model, tokenizer, args, before)
+                (long_recall if args.long else garden)(model, tokenizer, args, before)
                 finished.set()
                 return
             generated = []
@@ -299,7 +390,9 @@ if __name__ == "__main__":
     cli.add_argument("--model", type=Path, default=MODEL)
     cli.add_argument("--port", type=int, default=52419)
     cli.add_argument("--wire", action="store_true")
-    cli.add_argument("--garden", action="store_true")
+    workloads = cli.add_mutually_exclusive_group()
+    workloads.add_argument("--garden", action="store_true")
+    workloads.add_argument("--long", action="store_true")
     cli.add_argument("--backend", choices=("ring", "jaccl"), default="ring")
     cli.add_argument("--devices", nargs=2)
     run(cli.parse_args())
