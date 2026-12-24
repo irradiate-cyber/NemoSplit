@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+import ctypes
 import hashlib
 from importlib.metadata import version
 from ipaddress import IPv4Address
@@ -9,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+from statistics import median
+import struct
 import subprocess
 import tempfile
 import threading
@@ -17,6 +20,7 @@ import time
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["MLX_METAL_FAST_SYNCH"] = "0"
 from omlx._torch_stub import install
 
 install()
@@ -29,6 +33,7 @@ from omlx.cluster.inference_worker import (
     _validate_measured_weight_bytes,
 )
 from omlx.cluster.memory_guard import admission_budget, guard_rank_load, watch_rank_load
+from omlx.cluster.jaccl_side_channel import init_cluster_group
 from omlx.cluster.pipeline_compat import (
     install_pipeline_compatibility,
     pipeline_assignment_is_honored,
@@ -58,8 +63,8 @@ def memory():
     return available, counts["Swapouts"], pressure
 
 
-def watch(before, finished):
-    deadline = time.monotonic() + 180
+def watch(before, finished, seconds):
+    deadline = time.monotonic() + seconds
     while not finished.wait(0.4):
         try:
             available, outs, pressure = memory()
@@ -69,6 +74,126 @@ def watch(before, finished):
         except Exception as exc:
             report(stop=True, monitor_error=str(exc))
             os._exit(71)
+
+
+def connect(args, directory):
+    hosts = [str(host) for host in args.hosts]
+    if len(set(hosts)) != 2 or not all(host.is_link_local for host in args.hosts):
+        raise ValueError("Use two distinct Thunderbolt Bridge link-local IPv4 addresses")
+    if not 1024 <= args.port <= 65535:
+        raise ValueError("Use an unprivileged port")
+    local = subprocess.check_output(["/usr/sbin/ipconfig", "getifaddr", "bridge0"], text=True).strip()
+    route = subprocess.check_output(["/sbin/route", "-n", "get", hosts[1-args.rank]], text=True)
+    if local != hosts[args.rank] or re.findall(r"interface:\s+(\S+)", route) != ["bridge0"]:
+        raise ValueError("Expected the dedicated Thunderbolt bridge route")
+    for key in ("MLX_JACCL_COORDINATOR", "MLX_HOSTFILE", "MLX_IBV_DEVICES", "MLX_JACCL_RING",
+                "JACCL_RANK", "JACCL_IBV_DEVICES", "JACCL_COORDINATOR", "JACCL_RING",
+                "OMLX_COORDINATOR_ADDRESSES"):
+        os.environ.pop(key, None)
+    os.environ["MLX_RANK"] = str(args.rank)
+    settings = Path(directory) / "peers.json"
+    if args.backend == "jaccl":
+        if not args.devices or not all(re.fullmatch(r"rdma_en[0-9]+", d) for d in args.devices):
+            raise ValueError("Supply the two device names in rank order with --devices")
+        device = args.devices[args.rank]
+        state = subprocess.check_output(["ibv_devinfo", "-d", device, "-v"], text=True)
+        if "PORT_ACTIVE" not in state or not re.search(r"GID\s*\[\s*\d+\s*\]\s*:\s*::ffff:", state, re.I):
+            raise RuntimeError("Expected an active device with an IPv4-mapped GID")
+        settings.write_text(json.dumps([[None, args.devices[0]], [args.devices[1], None]]))
+        os.environ.update(MLX_IBV_DEVICES=str(settings), MLX_JACCL_COORDINATOR=f"{hosts[0]}:{args.port}")
+    else:
+        if args.devices:
+            raise ValueError("RDMA devices are for JACCL only")
+        settings.write_text(json.dumps([[f"{host}:{args.port}"] for host in hosts]))
+        os.environ["MLX_HOSTFILE"] = str(settings)
+    group = init_cluster_group(mx, backend=args.backend, strict=True)
+    for candidate in (group, mx.distributed.init()):
+        if candidate.rank() != args.rank or candidate.size() != 2:
+            raise RuntimeError("Unexpected MLX group")
+    if mx.distributed.all_gather(mx.array([args.rank], dtype=mx.int32)).tolist() != [0, 1]:
+        raise RuntimeError("Default MLX group did not carry both ranks")
+    probe = mx.full((1, 1, 3, 3072), args.rank + 1, dtype=mx.bfloat16)
+    if args.rank:
+        mx.eval(mx.distributed.send(probe, 0))
+    else:
+        probe = mx.distributed.recv_like(probe, 1)
+    ok = int(mx.all(probe == 2).item())
+    if mx.distributed.all_gather(mx.array([ok], dtype=mx.int32)).tolist() != [1, 1]:
+        raise RuntimeError("Default group failed the BF16 stage transfer")
+    report(backend=args.backend, rank=args.rank, strict=True, gathered=[0, 1], bf16=True)
+    return group
+
+
+def process_reads():
+    values = (ctypes.c_uint64 * 20)()
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(os.getpid(), 2, ctypes.byref(values)):
+        raise OSError("Cannot read process I/O")
+    return values[18]
+
+
+def digest(ids):
+    return hashlib.sha256(struct.pack(f">{len(ids)}I", *ids)).digest()
+
+
+def garden(model, tok, args, before):
+    prompt = ("Write a detailed, numbered guide to caring for a vegetable garden, "
+              "including 30 different practical tips. Give a paragraph for each tip.")
+    cases = [("What is 17 times 23? Reply with just the integer.", 29, "391"),
+             ("What is the capital of Japan? Give only the city name.", 28, "tokyo")]
+    times, rates, outputs = [], [], []
+    for i, (text, length, expected) in enumerate(cases + [(prompt, 42, None)] * 5, -1):
+        rendered = tok.apply_chat_template([{"role":"user","content":text}], tokenize=False,
+                                           add_generation_prompt=True, reasoning_effort="low")
+        ids = tok.encode(rendered, add_special_tokens=False)
+        if len(ids) != length or (i > 0 and digest(ids).hex() !=
+                                 "9f683444dc7a191b50187cf4857dee8ef04fb13de2feada7c9d9a3068a18e85f"):
+            raise ValueError("Prompt differs from the SSD benchmark")
+        cache, out = model.make_cache(), []
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        if mx.distributed.all_gather(mx.array([i], dtype=mx.int32)).tolist() != [i, i]:
+            raise RuntimeError("Trial mismatch")
+        base = process_reads()
+        start = time.perf_counter()
+        for _ in range(128):
+            logits = model(mx.array([out[-1:] if out else ids], dtype=mx.int32), cache=cache)[0, -1]
+            if not mx.all(mx.isfinite(logits)).item():
+                raise ValueError("Nonfinite logits")
+            out.append(int(mx.argmax(logits).item()))
+            if len(out) == 1:
+                first = time.perf_counter()
+            if out[-1] == 2:
+                break
+        end = time.perf_counter()
+        reads = process_reads() - base
+        peak = mx.get_peak_memory()
+        _, after, pressure = memory()
+        answer = tok.decode(out, skip_special_tokens=False).split("[/THINK]")[-1].lower()
+        if len(out) < 2 or (expected not in answer if expected else len(out) != 128):
+            raise ValueError("Wrong warmup answer or short generation")
+        record = digest(ids) + digest(out) + struct.pack(">QQii", reads, peak, after-before, pressure)
+        both = bytes(mx.distributed.all_gather(mx.array(list(record), dtype=mx.int32)).tolist())
+        other = both[len(record):] if args.rank == 0 else both[:len(record)]
+        if len(both) != 2*len(record) or other[:64] != record[:64]:
+            raise RuntimeError("Ranks disagree on prompt or generated tokens")
+        peer_reads, peer_peak, peer_swaps, peer_pressure = struct.unpack(">QQii", other[64:])
+        if pressure != 1 or peer_pressure != 1 or after != before or peer_swaps:
+            raise MemoryError("Pressure or swap guard stopped this run")
+        rate = (len(out)-1)/(end-first)
+        report(rank=args.rank, backend=args.backend, trial=i, n=length, tokens=len(out),
+               ttft_s=first-start, decode_tps=rate, input_sha256=digest(ids).hex(),
+               output_sha256=digest(out).hex(), process_read_B=reads, peer_read_B=peer_reads,
+               peak_B=peak, peer_peak_B=peer_peak, swapouts=after-before, pressure=pressure,
+               peer_swapouts=peer_swaps, peer_pressure=peer_pressure)
+        if i > 0:
+            times.append(first-start)
+            rates.append(rate)
+            outputs.append(digest(out).hex())
+            print(f"{i} {times[-1]:.6f}s {rate:.6f} tok/s {reads}+{peer_reads} B read", flush=True)
+        del cache, logits
+    print(f"PASS {args.backend} rank {args.rank} median {median(times):.6f}s "
+          f"{median(rates):.6f} tok/s, distinct hashes {len(set(outputs))}", flush=True)
+    print(outputs[0], flush=True)
 
 
 def run(args):
@@ -120,15 +245,9 @@ def run(args):
         if budget <= 0:
             raise MemoryError("Rank memory ceiling unavailable")
         finished = threading.Event()
-        threading.Thread(target=watch, args=(before, finished), daemon=True).start()
+        threading.Thread(target=watch, args=(before, finished, 240 if args.garden else 180), daemon=True).start()
         with tempfile.TemporaryDirectory() as name, ExitStack() as resources:
-            hostfile = Path(name) / "ring.json"
-            hostfile.write_text(json.dumps([[f"{ip}:{args.port}"] for ip in args.hosts]))
-            os.environ.update(MLX_RANK=str(args.rank), MLX_HOSTFILE=str(hostfile))
-            group = mx.distributed.init(backend="ring", strict=True)
-            if group.rank() != args.rank or group.size() != 2:
-                raise RuntimeError("Unexpected MLX ring")
-            report(ring=True, rank=args.rank)
+            group = connect(args, name)
             if args.wire:
                 wired = min(budget, capacity, stage.planned_weight_bytes + 600_000_000)
                 previous = mx.set_wired_limit(wired)
@@ -146,6 +265,11 @@ def run(args):
                 raise RuntimeError("Measured weights or cache length differ from plan")
             if tokenizer.encode(prompt, add_special_tokens=False) != ids:
                 raise RuntimeError("Tokenizer changed")
+            if args.garden:
+                del cache
+                garden(model, tokenizer, args, before)
+                finished.set()
+                return
             generated = []
             x = mx.array([ids])
             for _ in range(96):
@@ -175,4 +299,7 @@ if __name__ == "__main__":
     cli.add_argument("--model", type=Path, default=MODEL)
     cli.add_argument("--port", type=int, default=52419)
     cli.add_argument("--wire", action="store_true")
+    cli.add_argument("--garden", action="store_true")
+    cli.add_argument("--backend", choices=("ring", "jaccl"), default="ring")
+    cli.add_argument("--devices", nargs=2)
     run(cli.parse_args())
