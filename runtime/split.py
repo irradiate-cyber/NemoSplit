@@ -208,12 +208,25 @@ def block_size(pos):
 
 
 def transfer(sock, stage, ids, offset, last, step):
+    # Keep just one pending prefill acknowledgement. Advance chunk B locally
+    # while the peer evaluates A, then drain A before handing over B. Both
+    # sides still evaluate all layers once, in order. Decode stays synchronous.
+    pipeline = step == 0 and getattr(stage, "prefill", "serial") == "pipeline"
     streams, shared = stage.advance(stage.embed(ids), None)
     hdr, data = pack(streams, shared)
-    send(sock, dict(hdr, pos=offset, step=step, last=last), data)
-    reply, raw = recv(sock)
     end = offset + len(ids)
-    require(not raw and reply.get("next") == end and reply.get("step") == step, "Peer cache mismatch")
+    if pipeline and offset:
+        ack, raw = recv(sock)
+        require(not raw and ack == {"next": offset, "step": 0}
+                and type(ack["step"]) is int and type(ack["next"]) is int,
+                "Invalid prefill acknowledgement")
+    send(sock, dict(hdr, pos=offset, step=step, last=last), data)
+    if pipeline and not last:
+        stage.verify(end)
+        return None
+    reply, raw = recv(sock)
+    require(not raw and type(reply.get("next")) is int and type(reply.get("step")) is int
+            and reply["next"] == end and reply["step"] == step, "Peer cache mismatch")
     stage.verify(end)
     if not last:
         require("id" not in reply, "Premature decode")
@@ -421,6 +434,8 @@ def main():
     ap.add_argument("rank", type=int, choices=[0,1])
     ap.add_argument("local")
     ap.add_argument("peer")
+    ap.add_argument("--prefill", choices=("serial", "pipeline"), default="serial",
+                    help="Overlap adjacent prompt chunks across the two stages")
     ap.add_argument("--model", type=Path, default=DEFAULT)
     ap.add_argument("--prompt", default="What is 17 times 23? Reply with just the integer.")
     ap.add_argument("--tokens", type=int, default=48)
@@ -436,6 +451,7 @@ def main():
     op.add_argument("--plan", action="store_true")
     op.add_argument("--run", action="store_true")
     a = ap.parse_args()
+    require(not a.capacity_test or a.prefill == "serial", "Synthetic gaps require serial prefill")
     if a.probe:
         a.tokens = 3
     require(1 <= a.tokens <= MAX_OUT, "Token count outside the test range")
@@ -477,8 +493,8 @@ def main():
     check_ram(report=True)
     with connect(a.rank, a.local, a.peer) as sock:
         print("Thunderbolt bridge connected", "probe" if a.probe else "40-layer run")
-        match(sock, {"digest":plan.digest, "versions":v, "probe":a.probe, "steps":a.tokens, "protocol":3,
-                     "context":a.context, "synthetic":a.capacity_test})
+        match(sock, {"digest":plan.digest, "versions":v, "probe":a.probe, "steps":a.tokens, "protocol":5,
+                     "context":a.context, "prefill":a.prefill, "synthetic":a.capacity_test})
         # macOS can compress idle anonymous pages as individual layers load.
         # Require at least 95% of this stage up front and stop at any sign
         # of elevated pressure or new swapouts. This never changes system VM limits.
@@ -488,6 +504,8 @@ def main():
         old = mx.set_wired_limit(min(budget, need))
         try:
             stage = Stage(plan, cfg, a.probe)
+            stage.prefill = a.prefill
+            print("Prompt prefill:", stage.prefill, flush=True)
             match(sock, {"ready":True})
             session(sock, stage, tok, a)
             print(f"Rank {a.rank} last request peak MLX {mx.get_peak_memory()/GB:.3f} GB")

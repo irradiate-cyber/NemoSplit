@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import socket
+from threading import Barrier
 import struct
 import sys
 import tempfile
@@ -115,9 +116,10 @@ class ContextTests(unittest.TestCase):
             s.settimeout(3)
         return a, b
 
-    def exchange(self, **opts):
+    def exchange(self, prefill="serial", **opts):
         client, server = self.pair()
         left, right = FakeStage(0), FakeStage(1)
+        left.prefill = prefill
         tokenizer = FakeTokenizer()
         with patch.object(split, "pack", pack_ids), patch.object(split, "unpack", unpack_ids):
             with ThreadPoolExecutor(1) as ex:
@@ -147,6 +149,39 @@ class ContextTests(unittest.TestCase):
                 self.assertEqual(stage.attention[0].step, ((n+3+255)//256)*256)
                 self.assertEqual(tok.decoded, [[101, 102, 103]])
                 self.assertEqual(stage.gaps, [])
+
+    def test_overlap_requires_concurrent_execution_and_preserves_tokens(self):
+        # A serial controller cannot reach this barrier before the worker replies.
+        barrier = Barrier(2, timeout=2)
+        advance = FakeStage.advance
+
+        def synchronized(stage, streams, shared):
+            if (stage.rank, stage.attention[0].offset) in ((0, 128), (1, 0)):
+                barrier.wait()
+            return advance(stage, streams, shared)
+
+        for n in (1, 126, 127, 254, 255, 2049):
+            prompt = "x" * n
+            baseline, expected = self.exchange(prompt=prompt)
+            with patch.object(FakeStage, "advance", synchronized if n > 126 else advance):
+                piped, actual = self.exchange(prompt=prompt, prefill="pipeline")
+            self.assertEqual(baseline.requests, piped.requests)
+            self.assertEqual(expected.decoded, actual.decoded)
+            self.assertEqual(baseline.predictions, piped.predictions)
+
+    def test_bad_pending_ack_aborts_before_sending_next_block(self):
+        for ack in ({"next": 127, "step": 0}, {"next": 128, "step": 1},
+                    {"next": 128, "step": False}, {"next": 128, "step": 0, "id": 7}):
+            a, b = self.pair()
+            stage = FakeStage(0)
+            stage.prefill = "pipeline"
+            stage.reset(256)
+            with patch.object(split, "pack", pack_ids):
+                self.assertIsNone(split.transfer(a, stage, [7]*128, 0, False, 0))
+                split.recv(b)
+                split.send(b, ack)
+                with self.assertRaisesRegex(ValueError, "acknowledgement"):
+                    split.transfer(a, stage, [7], 128, True, 0)
 
     def test_smaller_blocks_after_threshold(self):
         self.assertEqual(split.block_size(131072-128), 128)
