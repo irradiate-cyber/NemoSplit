@@ -124,6 +124,10 @@ case "$tool ${1:-}" in
 [[ $1 == -IB && $2 == -c && $3 == *mx.metal.is_available* ]] || exit 95
 if [[ $PWD == */omlx-* ]]; then
     [[ $3 == *nano_draft_4bit* && $3 == *NanoPrefixCache* && $3 == *dashboard/_cluster.html* ]] || exit 97
+    [[ $3 == *'version("mlx")'* && $3 == *'0.33.0'* && $3 == *'ExecutionSettings.from_dict(settings.to_dict())'* ]] || exit 97
+    for key in input_residency cache_only reuse_first; do
+        [[ $3 == *"nano_$key=True"* && $3 == *"\"$key\""* ]] || exit 97
+    done
 fi
 [[ -z ${FAIL_IMPORT:-} ]] || { echo 'Simulated import failure' >&2; exit 96; }
 END
@@ -203,6 +207,7 @@ esac
                     self.assertIn("--locked", calls)
                 else:
                     self.assertIn("--extra cluster", calls)
+                    self.assertIn("--python 3.12", calls)
                     self.assertNotIn("npm", calls)
                 self.invoke(name)
                 self.assertEqual((self.home / "calls").read_text(), calls)

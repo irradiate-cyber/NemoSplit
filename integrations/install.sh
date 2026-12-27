@@ -70,19 +70,30 @@ if [[ $project == exo ]]; then
     EXO_HOME="$PWD/.venv/exo-home" .venv/bin/python -IB -c 'import exo_rs, mlx.core as mx; from exo.worker.engines.mlx.models.registry import pipeline_loader_for; assert mx.metal.is_available() and pipeline_loader_for("mistral_large5") is not None'
 else
     .venv/bin/python -IB -c '
+from importlib.metadata import version
 import zeroconf, mlx.core as mx
+from omlx.cluster.nano_residency import apply_input_residency
 from omlx.cluster.performance import ExecutionSettings
 from omlx.patches.mistral_large5.nano_prefix import NanoPrefixCache
 from omlx.patches.mistral_large5.pipeline import load_pipeline_stage
 from omlx_web.routes import templates
 
+installed = version("mlx")
+if installed != "0.33.0":
+    raise SystemExit(f"Expected MLX 0.33.0 for this oMLX revision, found {installed}")
 assert mx.metal.is_available() and callable(load_pipeline_stage)
 settings = ExecutionSettings(nano_prediction=True, nano_draft_4bit=True,
+                             nano_input_residency=True, nano_cache_only=True,
+                             nano_reuse_first=True,
                              nano_prefix_tokens=128, nano_prefix_sha256="0" * 64,
                              nano_cache_mib=512)
-assert settings.nano_session and callable(NanoPrefixCache)
+assert settings.nano_session and callable(NanoPrefixCache) and callable(apply_input_residency)
+restored = ExecutionSettings.from_dict(settings.to_dict())
+if restored != settings:
+    raise SystemExit("oMLX prediction settings failed to round-trip")
 panel = templates.get_template("dashboard/_cluster.html").render()
-for control in ("draft_4bit", "prefix-save", "cache_mib", "cache_ttl_s", "reserve_mib"):
+for control in ("prediction", "draft_4bit", "input_residency", "cache_only",
+                "reuse_first", "prefix-save", "cache_mib", "cache_ttl_s", "reserve_mib"):
     if f"cluster-nano-{control}-active" not in panel:
         raise SystemExit(f"Missing oMLX dashboard control: {control}")
 '

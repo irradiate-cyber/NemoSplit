@@ -4,7 +4,7 @@ The two patch files in this directory contain the changes we submitted upstream,
 
 | Project | PR and revision | Evidence |
 | --- | --- | --- |
-| oMLX | [#6981](https://github.com/jundot/omlx/pull/6981) · [50f93a7](https://github.com/irradiate-cyber/omlx/tree/50f93a744affdd8a255c2392ae2afc9bc3d4f401) | [64K dashboard API trials](../benchmarks/dashboard/README.md) ran on `63b80ab`. [Public prefix tests](../benchmarks/dashboard/public-prefix/README.md) cover this revision. |
+| oMLX | [#6981](https://github.com/jundot/omlx/pull/6981) · [adadb51](https://github.com/irradiate-cyber/omlx/tree/adadb510f820abbd6400947fe1bf75160cbd7dbe) | [64K dashboard API trials](../benchmarks/dashboard/README.md) ran on `63b80ab`. [Public prefix tests](../benchmarks/dashboard/public-prefix/README.md) ran on `50f93a7`. [Prediction tests](../benchmarks/dashboard/prediction/README.md) cover this revision. |
 | EXO | [#2656](https://github.com/exo-explore/exo/pull/2656) · [d98e83c](https://github.com/irradiate-cyber/exo/tree/d98e83c6292b36a228700f3d1b6f86de9a9c6865) | [Two-Mac decoder test](../benchmarks/exo-native/README.md). [EXO Lab](../extras/exo-lab/README.md) has a separate installer and runtime. |
 
 ## Install on each Mac
@@ -34,7 +34,7 @@ The installer checks Metal and imports each fork’s Nano loader. It leaves both
 Run the command for your selected build. The oMLX command is an offline planning example. It uses sample capacities and does not load the model.
 
 ```bash
-"$HOME/Applications/NemoSplit-Forks/omlx-50f93a744aff/.venv/bin/omlx" cluster plan \
+"$HOME/Applications/NemoSplit-Forks/omlx-adadb510f820/.venv/bin/omlx" cluster plan \
   --model-size 54GB --layers 40 --node coordinator=36GiB --node worker=36GiB --reserve 4GiB --json
 ```
 
@@ -46,7 +46,19 @@ Review network settings before launching either server. EXO can bind its API on 
 
 ## Configure NemoChonk in oMLX
 
-Run the installed fork on both Macs. In **Settings → Advanced**, enable **Distributed Inference** and restart oMLX on each Mac if the Cluster tab is missing. Pair the Macs and select the same Nano checkpoint. On the coordinator, open **Cluster → NemoChonk Nano · Experimental** in a new plan or an existing deployment. The following options start off. Either can run on its own or together with the other. For this experimental session, omit temperature or use `0`.
+Run the installed fork on both Macs. In **Settings → Advanced**, enable **Distributed Inference** and restart oMLX on each Mac if the Cluster tab is missing. Pair the Macs and select the same Nano checkpoint. On the coordinator, open **Cluster → NemoChonk Nano · Experimental** in a new plan or an existing deployment. The following options start off. For this experimental session, omit temperature or use `0`.
+
+### Tune two-token prediction
+
+Select **Fixed two-token prediction**. The advanced controls apply to one deployed model. The predicting Mac still checks the proposed text against the main model.
+
+- **Keep input weights in memory** asks Metal to retain more weights on the Mac that runs the first 21 layers. This may leave less memory for other apps. The worker checks its budget and leaves the default in place if it cannot retain a 2 GB reserve. The request is local to the process. No system memory settings change.
+- **Update only the prediction cache** saves what the next step needs for confirmed tokens and skips the rest of that draft computation.
+- **Reuse the first draft step** keeps the entry already computed from confirmed history. Later entries still depend on verification. You can combine this with the cache update option.
+
+For a running deployment, wait for requests to finish. On a tight memory budget choose **Unload weights** first. Choose **Preview changes**, confirm the split, then **Apply signed re-plan**. Both workers reload. Wait for **Ready**. A positive `nano_input_wired_limit_bytes` on the input worker reports the process limit applied in bytes. Actual residency can be lower. To restore the previous settings, clear the new options and repeat the preview and apply steps.
+
+[View the controls and compare measured results on two Macs](../benchmarks/dashboard/prediction/README.md).
 
 ### Reduce prediction memory
 
