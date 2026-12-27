@@ -122,6 +122,9 @@ case "$tool ${1:-}" in
         cat > .venv/bin/python <<'END'
 #!/bin/bash
 [[ $1 == -IB && $2 == -c && $3 == *mx.metal.is_available* ]] || exit 95
+if [[ $PWD == */omlx-* ]]; then
+    [[ $3 == *nano_draft_4bit* && $3 == *NanoPrefixCache* && $3 == *dashboard/_cluster.html* ]] || exit 97
+fi
 [[ -z ${FAIL_IMPORT:-} ]] || { echo 'Simulated import failure' >&2; exit 96; }
 END
         chmod +x .venv/bin/*

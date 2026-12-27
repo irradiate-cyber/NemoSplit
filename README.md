@@ -14,13 +14,13 @@ Start with the [standalone setup](#2-install-on-a-fresh-pair) for the original r
 
 | Optional build | Install on both Macs | Included changes |
 | --- | --- | --- |
-| [oMLX PR #6981](https://github.com/jundot/omlx/pull/6981) | `bash setup.sh omlx` | [Cluster loader, prompt overlap and cache accounting](integrations/omlx.patch) |
+| [oMLX PR #6981](https://github.com/jundot/omlx/pull/6981) | `bash setup.sh omlx` | [Dashboard setup for 4-bit prediction and a shared public prefix in RAM](integrations/README.md#configure-nemochonk-in-omlx) · [Patch](integrations/omlx.patch) |
 | [EXO PR #2656](https://github.com/exo-explore/exo/pull/2656) | `bash setup.sh exo` | [Native decoder, 20/20 placement and bounded prompt processing](integrations/exo.patch) |
 
 See [requirements, source-only setup and validation](integrations/README.md) first. Add `--check` to inspect prerequisites without installing. Keep only one model workload running at a time on a 36 GiB pair.
 
 - **Standalone runner.** [Compare TCP and RDMA through 64K input tokens](benchmarks/README.md). In five matched short trials, median generation rose from 14.59 to 26.19 tok/s with RDMA.
-- **[Download the experimental oMLX fork (source ZIP)](https://github.com/irradiate-cyber/omlx/archive/72fcdb6a86802adc1cce42e47039ad80d804f164.zip).** This separate build splits NemoChonk inside oMLX’s cluster pipeline. [Get the source](#test-the-omlx-fork) or [see both 64K dashboard API trials and reproduce their prompts](benchmarks/dashboard/README.md).
+- **[Download the experimental oMLX fork (source ZIP)](https://github.com/irradiate-cyber/omlx/archive/50f93a744affdd8a255c2392ae2afc9bc3d4f401.zip).** This separate build splits NemoChonk inside oMLX’s cluster pipeline. [Get the source](#test-the-omlx-fork) or [see the 8K–64K coding results and before-and-after screenshots](benchmarks/dashboard/public-prefix/README.md).
 - **[Test the native EXO candidate](benchmarks/exo-native/README.md).** The [proposed EXO model family](https://github.com/exo-explore/exo/pull/2656) loads only the layers assigned to each Mac. The separate two-Mac test sends activations across Thunderbolt Bridge and checks text retrieval through 65,536 input tokens. Dashboard and server validation are separate steps.
 - **[EXO NemoLab](extras/exo-lab/README.md).** This optional web panel uses a separate, modified copy of EXO 1.0.71 with configurable layer placement, TCP over Thunderbolt Bridge and either 32K or 64K total context. It buffers each answer until the worker confirms completion. It leaves the upstream EXO app unchanged and adds no native model picker support.
 - **[Serve NemoSplit over HTTPS](extras/exo-lab/NETWORK.md#direct-https-for-a-trusted-lan).** Use the controller’s OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints. For sessions longer than the default idle timeout, see [keep-loaded mode](#keep-nemosplit-loaded).
@@ -240,17 +240,19 @@ This removes only the alias. The macOS RDMA switch stays on. The scripts leave m
 
 ## Test the oMLX fork
 
-The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/72fcdb6a86802adc1cce42e47039ad80d804f164) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). Run `bash setup.sh omlx` for a separate build of the fork. The `worker` and `controller` commands install the standalone NemoSplit runtime. To inspect the fork without building it, download the ZIP above or run these commands in a fresh directory on each Mac.
+**For coding agents**, use the [Cluster dashboard controls](integrations/README.md#configure-nemochonk-in-omlx) to enable either feature independently. A 4-bit draft table saves memory during two-token prediction with a 21/19 split. A shared prefix lets both Macs reuse work on a fixed public opening, such as a coding guide. Only approve text every client may see. Both options start off and apply only to the oMLX fork.
+
+The [oMLX source on GitHub](https://github.com/irradiate-cyber/omlx/tree/50f93a744affdd8a255c2392ae2afc9bc3d4f401) contains our proposed change in [upstream PR #6981](https://github.com/jundot/omlx/pull/6981). Run `bash setup.sh omlx` for a separate build of the fork. The `worker` and `controller` commands install the standalone NemoSplit runtime. To inspect the fork without building it, download the ZIP above or run these commands in a fresh directory on each Mac.
 
 ```zsh
 git clone --no-checkout https://github.com/irradiate-cyber/omlx.git omlx-nano
-git -C omlx-nano switch --detach 72fcdb6a86802adc1cce42e47039ad80d804f164
+git -C omlx-nano switch --detach 50f93a744affdd8a255c2392ae2afc9bc3d4f401
 git -C omlx-nano rev-parse HEAD
 ```
 
-Check that both Macs print the full revision above. This head adds tests to the same oMLX runtime we tested at [63b80ab](https://github.com/irradiate-cyber/omlx/tree/63b80ab8f254ef8979d5384b2a30936a5f40a208). The fork runs separately from the standalone install.
+Check that both Macs print the full revision above. This revision adds a 4-bit prediction table and an opt-in public prefix cache. [See the live dashboard, cold and warm timings and memory limits](benchmarks/dashboard/public-prefix/README.md). The fork runs separately from the standalone install.
 
-**Native dashboard API.** The paired Macs loaded, unloaded and reloaded the model through the cluster API. Two uncached 65,536-token prompts returned the correct answers over TCP. First tokens took 131.35 and 131.02 seconds, followed by 41.18 and 39.57 tok/s. The coordinator needed Aggressive memory policy on this pair. Both workers stayed on Balanced. [See the settings, failed attempts, prompt generator and trial data](benchmarks/dashboard/README.md). We tested through a separate HTTPS adapter. The visual wizard, sustained concurrency and recovery after restart remain unverified.
+**Earlier dashboard API tests on [63b80ab](https://github.com/irradiate-cyber/omlx/tree/63b80ab8f254ef8979d5384b2a30936a5f40a208).** The paired Macs loaded, unloaded and reloaded the model through the cluster API. Two uncached 65,536-token prompts returned the correct answers over TCP. First tokens took 131.35 and 131.02 seconds, followed by 41.18 and 39.57 tok/s. The coordinator needed Aggressive memory policy on this pair. Both workers stayed on Balanced. [See the settings, failed attempts, prompt generator and trial data](benchmarks/dashboard/README.md). We tested through a separate HTTPS adapter. The visual wizard, sustained concurrency and recovery after restart remain unverified.
 
 **Earlier direct benchmark.** To reproduce the original decoder timings on oMLX revision `272b644`, follow the [two-Mac benchmark guide](benchmarks/upstream/README.md). The guide creates an isolated oMLX checkout and requires the complete checkpoint on both Macs.
 

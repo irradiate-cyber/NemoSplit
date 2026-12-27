@@ -69,7 +69,23 @@ if [[ $project == exo ]]; then
     [[ -s dashboard/build/index.html ]] || fail 'Missing dashboard.'
     EXO_HOME="$PWD/.venv/exo-home" .venv/bin/python -IB -c 'import exo_rs, mlx.core as mx; from exo.worker.engines.mlx.models.registry import pipeline_loader_for; assert mx.metal.is_available() and pipeline_loader_for("mistral_large5") is not None'
 else
-    .venv/bin/python -IB -c 'import zeroconf, mlx.core as mx; from omlx.patches.mistral_large5.pipeline import load_pipeline_stage; assert mx.metal.is_available() and callable(load_pipeline_stage)'
+    .venv/bin/python -IB -c '
+import zeroconf, mlx.core as mx
+from omlx.cluster.performance import ExecutionSettings
+from omlx.patches.mistral_large5.nano_prefix import NanoPrefixCache
+from omlx.patches.mistral_large5.pipeline import load_pipeline_stage
+from omlx_web.routes import templates
+
+assert mx.metal.is_available() and callable(load_pipeline_stage)
+settings = ExecutionSettings(nano_prediction=True, nano_draft_4bit=True,
+                             nano_prefix_tokens=128, nano_prefix_sha256="0" * 64,
+                             nano_cache_mib=512)
+assert settings.nano_session and callable(NanoPrefixCache)
+panel = templates.get_template("dashboard/_cluster.html").render()
+for control in ("draft_4bit", "prefix-save", "cache_mib", "cache_ttl_s", "reserve_mib"):
+    if f"cluster-nano-{control}-active" not in panel:
+        raise SystemExit(f"Missing oMLX dashboard control: {control}")
+'
 fi
 printf '%s\n' "$revision" > "$marker"
 printf 'Installed. No services started. Inspect the CLI with\n  "%s/.venv/bin/%s" --help\n' "$PWD" "$project"
